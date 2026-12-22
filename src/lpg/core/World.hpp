@@ -29,14 +29,17 @@ namespace lpg {
         World();
         ~World();
 
+        World(const World&) = delete;
+        World(const World&&) = delete;
+        World& operator=(const World&) = delete;
+        World& operator=(const World&&) = delete;
+
         template<typename TEntity>
         void registerEntityType(const EntityInterface& entityInterface) {
 
             //TODO make sure bases are registered (later)
-
             int entityTypeId = detail::GetEntityTypeId<TEntity>();
-            saveEntityInterface(entityInterface, entityTypeId);
-
+            registerEntityTypeImpl(entityInterface, entityTypeId, reflect::type_name<TEntity>());
         }
 
         template<typename TSystem>
@@ -64,18 +67,20 @@ namespace lpg {
             //TODO recursively spawn managed components
             //(later)
 
+            postSpawnImpl(ent, entTypeId);
+
             return result.descriptor;
         }
 
-        bool World::despawnEntity(EntityDescriptor entityDescriptor);
+        bool despawnEntity(EntityDescriptor entityDescriptor);
 
-        /* TODO performance:
+        /* TODO [optimization]:
          * replace result type with EntityQueryResult */
         template<typename TEntity>
         std::vector<TEntity*> query(auto&&... predicates) {
             int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
             std::vector<TEntity*> result;
-            getAll(entTypeId, &result, [](void* userdata, void* vpEntBeg, void* vpEntEnd) {
+            forEachEntityImpl(entTypeId, &result, [](void* userdata, void* vpEntBeg, void* vpEntEnd) {
                 auto* vResult = static_cast<std::vector<TEntity*>*>(userdata);
                 auto* entBeg = static_cast<TEntity*>(vpEntBeg);
                 auto* entEnd = static_cast<TEntity*>(vpEntEnd);
@@ -87,8 +92,26 @@ namespace lpg {
         }
 
         template<typename TEntity, typename TMessage>
-        void sendMessageToAll() {
+        void sendMessage(const TEntity& entity, const TMessage& msg) {
+            int entTypeId = detail::GetEntityTypeId<TEntity>();
+            int msgTypeID = detail::GetMessageTypeId<TMessage>();
 
+            sendMessageImpl(entTypeId, &entity, msgTypeID, &msg);
+        }
+
+        template<typename TEntity, typename TMessage>
+        void broadcastMessageToType(const TMessage& msg) {
+            int entTypeId = detail::GetEntityTypeId<TEntity>();
+            int msgTypeID = detail::GetMessageTypeId<TMessage>();
+
+            broadcastMessageImpl(entTypeId, msgTypeID, &msg);
+        }
+
+        template<typename TMessage>
+        void broadcastMessage(const TMessage& msg) {
+            int msgTypeID = detail::GetMessageTypeId<TMessage>();
+
+            broadcastMessageImpl(-1, msgTypeID, &msg);
         }
 
         template<typename TEntity>
@@ -106,13 +129,16 @@ namespace lpg {
 
         void registerMessageTypeImpl(const std::string& name, int messageTypeId);
 
+        bool sendMessageImpl(int entTypeId, void* entity, int msgTypeId, void* msg);
+        bool broadcastMessageImpl(int entTypeId, int msgTypeId, void* msg);
+        bool postSpawnImpl(void* entity, int32_t entityTypeId);
+
         EntityVersionNumber getCurVersionNumOf(EntityID entId);
-        void saveEntityInterface(const EntityInterface& entityInterface, int32_t entTypeId);
-        int registerEntityTypeImpl(const std::string& name, const EntityInterface& entityInterface);
+        void registerEntityTypeImpl(const EntityInterface& entityInterface, int32_t entTypeId, const std::string& name);
         void relocateEntity(int32_t targetDescriptor, int32_t sourceDescriptor);
         void swapEntities(int32_t targetDescriptor, int32_t sourceDescriptor);
         int32_t createNewPage(int entityTypeId);
-        int32_t getFreePage(int entityTypeId);
+        int32_t getFreePageId(int entityTypeId);
         detail::ReserveEntityResult reserveEntity(int32_t entityTypeId);
 
 

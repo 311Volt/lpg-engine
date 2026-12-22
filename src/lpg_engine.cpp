@@ -5,7 +5,7 @@
 #include <bullet/btBulletDynamicsCommon.h>
 #include <lpg/lpg.hpp>
 
-#include <lpg/util/strided_span.hpp>
+#include <lpg/util/StridedSpan.hpp>
 
 #include <format>
 

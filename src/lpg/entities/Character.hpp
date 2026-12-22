@@ -9,10 +9,19 @@
 
 namespace lpg {
 
+    struct DupaMessage {
+        float amount;
+    };
+
     struct Character: BaseEntity {
         al::Vec3f position;
         al::Vec3f scale;
         al::Vec3f eyesOffset;
+
+        LPG_MESSAGE_HANDLER(DupaMessage);
+        void msg(DupaMessage msg) {
+            position.y += msg.amount;
+        }
     };
 
 }

@@ -15,6 +15,7 @@
 
 
 #ifdef _MSC_VER
+//TODO do i want to even give a fuck about msvc?
 #define LPG_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
 #else
 #define LPG_NO_UNIQUE_ADDRESS [[no_unique_address]]
@@ -27,24 +28,6 @@
 
 
 namespace lpg {
-    enum class AssetType {
-        Texture,
-        Model,
-        Material,
-        Shader,
-        SFX,
-        Music,
-        Script,
-        Font,
-        Blob
-    };
-
-    template<AssetType TPAssetType>
-    struct AssetPath {
-        static constexpr AssetType Type = TPAssetType;
-        std::string path;
-    };
-
     namespace detail {
         template<typename... Args>
         struct DataUnitHelper {
@@ -118,7 +101,7 @@ namespace lpg {
          * to map apparent member indices to real member indices, which is what the code below does.
          *
          * This approach also **breaks structured bindings** for obvious reasons.
-         * We could potentially provide our own std::get that is constrained to types that have attributes,
+         * We could potentially provide our own get() function that is constrained to types that have attributes,
          * which would solve the problem -- TODO try it once this incompatibility becomes an issue
          */
 

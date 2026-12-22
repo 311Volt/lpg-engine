@@ -6,7 +6,7 @@
 #define LPG_ENGINE_REGISTRY_HPP
 
 #include <concepts>
-#include <iostream>
+#include <iosfwd>
 
 #include <map>
 #include <string>

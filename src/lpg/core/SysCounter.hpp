@@ -5,6 +5,7 @@
 #ifndef LPG_ENGINE_SYSTEMCOUNTER_HPP
 #define LPG_ENGINE_SYSTEMCOUNTER_HPP
 
+#include <optional>
 #include <reflect>
 
 namespace lpg {
@@ -44,17 +45,26 @@ namespace lpg {
     class SystemCounters {
     public:
 
-
-
+        /* Acknowledges a system tick. If a frequency is returned, systems that are assigned to that
+         * frequency should be called.
+         *
+         * This function should be called 360 times a second for SysFreq enumeration naming to serve
+         * its intended function.
+         */
+        std::optional<SysFreq> tick() {
+            std::optional<SysFreq> result;
+            for (int i=0; i<counters.size(); ++i) {
+                counters[i] = (counters[i] + 1) % SysFreqToDivision(static_cast<SysFreq>(i));
+                if (counters[i] == 0) {
+                    result = static_cast<SysFreq>(i);
+                }
+            }
+            return result;
+        }
 
     private:
 
         std::array<int, std::to_underlying(SysFreq::MAX)> counters {};
-        void advanceCounters() {
-            for (int i=0; i<counters.size(); ++i) {
-                counters[i] = (counters[i] + 1) % SysFreqToDivision(static_cast<SysFreq>(i));
-            }
-        }
     };
 
 

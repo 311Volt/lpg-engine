@@ -7,13 +7,13 @@
 
 #include <string_view>
 #include <memory>
-#include <array>
 #include <axxegro/com/math/math.hpp> //TODO get rid of this dependency eventually
 #include <axxegro/core/Transform.hpp>
 
 #include "data.hpp"
 
-#include "../util/strided_span.hpp"
+#include "../util/StridedSpan.hpp"
+#include "../util/ArrayMap.hpp"
 
 namespace lpg {
 
@@ -100,12 +100,13 @@ namespace lpg {
         void (*fromJSON)(void*, std::string&);
 
         int32_t (*propertyNamePerfectHash)(std::string_view);
-        std::vector<void(*)(void* ent, void* prop)> setProperty;
-        std::vector<void*(*)(void* ent)> getProperty;
 
-        std::vector<void(*)(void* msg, void* ent)> sendMessage;
-        std::vector<void(*)(void* msg, TypeErasedStridedSpan ent)> sendMessageToMany;
-        std::vector<void(*)(void* msg, void* ent, size_t)> sendMessageToManyContiguous;
+        ArrayMap<int64_t, void(*)(void* ent, void* prop)> setProperty;
+        ArrayMap<int64_t, void*(*)(void* ent)> getProperty;
+
+        ArrayMap<int64_t, void(*)(void* msg, void* ent)> sendMessage;
+        ArrayMap<int64_t, void(*)(void* msg, TypeErasedStridedSpan ent)> sendMessageToMany;
+        ArrayMap<int64_t, void(*)(void* msg, void* ent, size_t)> sendMessageToManyContiguous;
 
     };
 

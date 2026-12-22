@@ -12,6 +12,7 @@
 
 namespace lpg {
 
+    /* A collection of convenience functions for using std::vector as an associative container. */
     namespace vec {
 
         template<typename TVecRef>
@@ -33,6 +34,19 @@ namespace lpg {
         void InsertAt(TVecRef&& vec, size_t index, typename std::remove_cvref_t<TVecRef>::value_type const& value) {
             ResizeFor(vec, index);
             vec[index] = value;
+        }
+
+        template<typename TVecRef>
+        bool IsPresentAt(TVecRef&& vec, size_t index) {
+            return index < vec.size();
+        }
+
+        template<typename TVecRef>
+        bool IsPresentAt(TVecRef&& vec, size_t index, typename std::remove_cvref_t<TVecRef>::value_type const& sentinel) {
+            if (index >= vec.size()) {
+                return false;
+            }
+            return vec[index] != sentinel;
         }
 
     }

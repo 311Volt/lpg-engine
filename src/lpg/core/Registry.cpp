@@ -3,6 +3,7 @@
 //
 
 #include "Registry.hpp"
+#include <iostream>
 
 void lpg::Registry::dump(std::ostream &os) {
     os << "Registry::dump(" << this << "):" << std::endl;

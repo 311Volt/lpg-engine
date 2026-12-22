@@ -212,11 +212,7 @@ namespace lpg {
                             + std::string(reflect::type_name<TEntity>())
                         );
                     }
-                    if (result.sendMessage.size() <= messageTypeId) {
-                        result.sendMessage.resize(messageTypeId + 1, nullptr);
-                        result.sendMessageToMany.resize(messageTypeId + 1, nullptr);
-                        result.sendMessageToManyContiguous.resize(messageTypeId + 1, nullptr);
-                    }
+
                     result.sendMessage[messageTypeId] = [](void* vpMsg, void* vpEnt) {
                         TEntity* entity = static_cast<TEntity*>(vpEnt);
                         MessageType* message = static_cast<MessageType*>(vpMsg);
