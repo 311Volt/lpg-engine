@@ -11,7 +11,7 @@
 #include <tuple>
 
 
-#include <axxegro/com/math/math.hpp>
+#include <alia/core/vec.hpp>
 
 
 #ifdef _MSC_VER
@@ -43,12 +43,12 @@ namespace lpg {
             int64_t,
             float,
             double,
-            al::Vec2i,
-            al::Vec3i,
-            al::Vec4i,
-            al::Vec2f,
-            al::Vec3f,
-            al::Vec4f,
+            alia::vec2i,
+            alia::vec3i,
+            alia::vec4i,
+            alia::vec2f,
+            alia::vec3f,
+            alia::vec4f,
             std::string
         >;
     }

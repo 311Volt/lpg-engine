@@ -1,15 +1,27 @@
-#include "axxegro/math/Vec2.hpp"
-#include "axxegro/prim/lldr.hpp"
-#include "axxegro/resources/Resource.hpp"
-#include <axxegro/axxegro.hpp>
-#include <iterator>
-#include <format>
+#include <alia/core/timing.hpp>
+#include <alia/events/event_queue.hpp>
+#include <alia/gfx/bitmap/image_io.hpp>
+#include <alia/gfx/frame.hpp>
+#include <alia/gfx/gfx_device.hpp>
+#include <alia/gfx/prim_buffers.hpp>
+#include <alia/gfx/text/font.hpp>
+#include <alia/gfx/texture.hpp>
+#include <alia/os/keyboard.hpp>
+#include <alia/os/terminate.hpp>
+#include <alia/os/window.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
-
-#include <iostream>
-
-using namespace al::ColorLiterals;
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <format>
+#include <iterator>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+#include <vector>
 
 
 class PerlinNoiseGenerator
@@ -17,7 +29,7 @@ class PerlinNoiseGenerator
 public:
 	PerlinNoiseGenerator(uint32_t seed = 0x12345678): seed(seed) {}
 
-	float operator()(al::Vec2f pos, int octaves = 1)
+	float operator()(alia::vec2f pos, int octaves = 1)
 	{
 		octaves = std::max(1, octaves);
 		float sum = 0, max = 0;
@@ -29,16 +41,18 @@ public:
 		return sum / max;
 	}
 
-	float baseOctave(al::Vec2f pos)
+	float baseOctave(alia::vec2f pos)
 	{
 		// https://en.wikipedia.org/wiki/Perlin_noise
-		al::Vec2f floorPos(std::floor(pos.x), std::floor(pos.y));
+		alia::vec2f floorPos(std::floor(pos.x), std::floor(pos.y));
 		auto interp = pos - floorPos;
 
 		float n[4];
 		for(int i=0; i<4; i++) {
-			al::Vec2f ipos = floorPos + al::Vec2f(!!(i&1), !!(i&2));
-			n[i] = randomGradient(ipos).dot(pos-ipos);
+			alia::vec2f ipos = floorPos + alia::vec2f(!!(i&1), !!(i&2));
+			alia::vec2f gradient = randomGradient(alia::vec2i(ipos));
+			alia::vec2f offset = pos - ipos;
+			n[i] = gradient.x * offset.x + gradient.y * offset.y;
 		}
 
 		float ix0 = interpolate(n[0], n[1], interp.x);
@@ -55,78 +69,93 @@ private:
 		return (b - a) * (3.0 - weight * 2.0) * weight * weight + a;
 	}
 
-	al::Vec2f randomGradient(al::Vec2<int> pos)
+	alia::vec2f randomGradient(alia::vec2i pos)
 	{
 		uint32_t a = pos.x * 89733 + pos.y * 2879327 + 0xB16B00B5;
 		a = a<<13 | a>>19;
 		a ^= seed;
 		a *= 0xD398A93F;
-		return al::Vec2f(std::cos(a), std::sin(a));
+		return alia::vec2f(std::cos(a), std::sin(a));
+	}
+};
+
+
+struct Vertex
+{
+	alia::vec3f position;
+	alia::color color;
+	alia::vec2f uv;
+
+	static constexpr auto elements() {
+		return std::array<alia::vertex_element, 3>{{
+			{alia::vertex_attr::position, alia::vertex_storage::float_3, offsetof(Vertex, position)},
+			{alia::vertex_attr::color_attr, alia::vertex_storage::float_4, offsetof(Vertex, color)},
+			{alia::vertex_attr::tex_coord, alia::vertex_storage::float_2, offsetof(Vertex, uv)},
+		}};
 	}
 };
 
 
 struct Mesh 
 {
-	std::vector<al::Vertex> vertices;
-	std::vector<int> indices;
+	std::vector<Vertex> vertices;
+	std::vector<uint16_t> indices;
 };
 
 
 struct Camera {
-	al::Vec3f pos;
-	al::Vec2d rot;
-	constexpr static al::Vec3f Up {0,0,-1};
+	alia::vec3f pos;
+	alia::vec2d rot;
+	constexpr static alia::vec3f Up {0,0,-1};
 
-	al::Vec3f forward() 
+	alia::vec3f forward() 
 	{
-		return al::Vec3f(
+		return alia::vec3f(
 			std::cos(rot.x) * std::cos(rot.y),
 			std::cos(rot.x) * std::sin(rot.y),
 			std::sin(-rot.x)
 		).normalized();
 	}
 	
-	void rotate(al::Vec2f delta) 
+	void rotate(alia::vec2d delta) 
 	{
 		rot += delta;
 		rot.x = std::clamp(rot.x, -1.5706, 1.5706);
-		rot.y = std::fmod(rot.y, ALLEGRO_PI * 2.0);
+		rot.y = std::fmod(rot.y, std::numbers::pi * 2.0);
 	}
 
-	al::Vec3f right() 
+	alia::vec3f right() 
 	{
 		return forward().cross(Up).normalized();
 	}
 
-	al::Transform transform() 
+	alia::transform transform() 
 	{
-		return al::Transform::Camera(pos, pos+forward(), Up);
+		return alia::transform::look_at(pos, pos+forward(), Up);
 	}
 };
 
 struct Skybox {
-	al::Bitmap texture;
+	alia::texture texture;
 	Mesh skyboxMesh;
 
-	Skybox(al::Bitmap&& texture)
+	Skybox(alia::texture&& texture)
 		: texture(std::move(texture))
 	{
 		skyboxMesh = createSkyboxMesh();
-		scaleUV();
 	}
 
 	static Mesh createSkyboxMesh()
 	{
-		static constexpr al::Vec3f positions[] = {
+		static constexpr alia::vec3f positions[] = {
 			{-1, -1, -1}, {-1, 1, -1}, {1, 1, -1}, {1, -1, -1}, // low part, clockwise
 			{-1, -1, 1},  {-1, 1, 1},  {1, 1, 1},  {1, -1, 1}, // high part, clockwise
 		};
-		static constexpr al::Vec2f wallUV[] = {
+		static constexpr alia::vec2f wallUV[] = {
 			{0, 2}, {1, 2}, {2, 2}, {3, 2}, {4, 2},
 			{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}
 		};
-		static constexpr al::Vec2f floorCeilingUV[] {
+		static constexpr alia::vec2f floorCeilingUV[] {
 			{1, 3}, {1, 2}, {2, 2}, {2, 3},
 			{1, 0}, {1, 1}, {2, 1}, {2, 0}
 		};
@@ -140,48 +169,41 @@ struct Skybox {
 			2, 3, 7, 3, 7, 8,
 			3, 4, 8, 4, 8, 9
 		};
-		std::array<al::Vertex, std::size(wallUV)> wallVertices;
-		std::array<al::Vertex, std::size(floorCeilingUV)> floorCeilingVertices;
+		// the texture is a 4x3 cross
+		auto cellToUV = [](alia::vec2f cell) {
+			return alia::vec2f(cell.x / 4.0f, cell.y / 3.0f);
+		};
 
-		for(unsigned i=0; i<wallVertices.size(); i++)
-			wallVertices[i] = {positions[(i%5)%4 + 4*(i/5)], wallUV[i]};
-		for(unsigned i=0; i<floorCeilingVertices.size(); i++)
-			floorCeilingVertices[i] = {positions[i], floorCeilingUV[i]};
-		
 		Mesh result;
-		for(auto v: wallVertices) result.vertices.push_back(v);
-		for(auto v: floorCeilingVertices) result.vertices.push_back(v);
+		for(unsigned i=0; i<std::size(wallUV); i++)
+			result.vertices.push_back({positions[(i%5)%4 + 4*(i/5)], alia::white, cellToUV(wallUV[i])});
+		for(unsigned i=0; i<std::size(floorCeilingUV); i++)
+			result.vertices.push_back({positions[i], alia::white, cellToUV(floorCeilingUV[i])});
 		for(auto i: wallIndices) result.indices.push_back(i);
-		for(auto i: floorCeilingIndices) result.indices.push_back(i + wallVertices.size());
+		for(auto i: floorCeilingIndices) result.indices.push_back(i + std::size(wallUV));
 
 		return result;
 	}
 
-	void scaleUV()
+	void render(alia::frame& frame) 
 	{
-		for(auto& vtx: skyboxMesh.vertices) {
-			vtx.setUV(vtx.getUV().hadamard({1.0/4.0,1.0/3.0}).hadamard(al::Vec2f(texture.size())));
-		}
-	}
-
-	void render() 
-	{
-		al::DrawIndexedPrim(skyboxMesh.vertices, skyboxMesh.indices, texture);
+		frame.set_texture(0, texture, alia::linear_clamp);
+		frame.draw_indexed<Vertex>(skyboxMesh.vertices, skyboxMesh.indices);
 	}
 };
 
 
 
-Mesh CreateTerrain(int sx, int sy, float height)
+Mesh CreateTerrain(int sx, int sy, float height, alia::vec2i textureSize)
 {
 	Mesh result;
 	PerlinNoiseGenerator perlin;
 	for(int y=0; y<sy; y++) {
 		for(int x=0; x<sx; x++) {
-			al::Vec2f pos(x, y);
+			alia::vec2f pos(x, y);
 			float vh = height*perlin(pos*0.01, 8);
-			al::Vertex vtx({pos.x, pos.y, vh}, pos*15.0, al::Gray(vh/height));
-			result.vertices.push_back(vtx);
+			alia::vec2f uv(pos.x * 15.0f / textureSize.x, pos.y * 15.0f / textureSize.y);
+			result.vertices.push_back({{pos.x, pos.y, vh}, alia::color::gray(vh/height), uv});
 			if(x < sx-1 && y < sy-1) {
 				for(auto offset: {0, 1, sx, 1, sx+1, sx}) {
 					result.indices.push_back(y*sx+x+offset);
@@ -196,81 +218,103 @@ Mesh CreateTerrain(int sx, int sy, float height)
 
 int main()
 {
-	std::set_terminate(al::Terminate);
-	al::FullInit();
+	std::set_terminate(alia::terminate);
 
-	al::Display display(1024, 768, 0, {}, {
-		{ALLEGRO_DEPTH_SIZE, 32}, 
-		{ALLEGRO_FLOAT_DEPTH, 1},
-		{ALLEGRO_VSYNC, 1}
+	alia::window window({1024, 768}, {.title = "LPG Engine Demo"});
+	alia::gfx_device device = alia::gfx_device::create();
+	auto swapchain = device.create_swapchain({
+		.target = window,
+		.vsync = alia::vsync_mode::suggest,
+		.framebuffer = {
+			.depth_bits = {32},
+			.float_depth = {true}
+		}
 	});
-	display.setTitle("LPG Engine Demo");
 
-	Mesh terrain = CreateTerrain(128, 128, 96);
-	al::VertexBuffer terrainVB(terrain.vertices);
-	al::IndexBuffer terrainIB(terrain.indices);
+	alia::texture rockTexture(device, alia::load_image("data/rock.jpg"));
+	Skybox skybox(alia::texture(device, alia::load_image("data/nightsky.jpg")));
+
+	// 128x128 is within reach of 16-bit indices, which all hardware supports
+	Mesh terrain = CreateTerrain(128, 128, 96, rockTexture.size());
+	alia::vertex_buffer<Vertex> terrainVB(device, std::span<const Vertex>(terrain.vertices));
+	alia::index_buffer<uint16_t> terrainIB(device, std::span<const uint16_t>(terrain.indices));
 
 	Camera camera;
 	camera.pos = {30, 30, 100};
 
-	al::Transform proj = al::Transform::PerspectiveFOV(78, 0.01, 10000);
-	al::EventLoop loop = al::EventLoop::Basic();
-	
-	auto builtinFont = al::Font::BuiltinFont();
+	alia::ttf_font font = alia::load_ttf_font("data/roboto.ttf", 16);
+	alia::hardware_glyph_buffer glyphs(device, font);
 
-	al::Bitmap::SetNewBitmapFlags(ALLEGRO_MIN_LINEAR | ALLEGRO_MAG_LINEAR);
-	al::Bitmap rockTexture("data/rock.jpg");
+	alia::event_queue events;
+	events.register_source(&window.get_event_source());
 
-	Skybox skybox(al::Bitmap("data/nightsky.jpg"));
+	if(!window.set_mouse_mode(alia::mouse_mode::relative))
+		throw std::runtime_error("relative mouse input is unavailable");
 
-	al::CurrentDisplay.hideCursor();
-	loop.enableEscToQuit();
-	loop.loopBody = [&](){
-		
-		//reset mouse to screen center
-		if((al::GetMousePos() - (display.size()/2.0)).length() > 15) {
-			al::SetMousePos(display.size()/2.0);
+	alia::frame_clock clock;
+	alia::fps_counter fps(0.25);
+	double displayedFPS = 0;
+
+	bool running = true;
+	while(running) {
+		window.poll();
+		while(!events.empty()) {
+			const auto event = events.pop();
+			if(event.get_if<alia::window_close_event>()) {
+				running = false;
+			} else if(const auto* key = event.get_if<alia::window_key_down_event>()) {
+				if(key->key == alia::key::escape)
+					running = false;
+			} else if(const auto* mouse = event.get_if<alia::mouse_relative_event>()) {
+				//rotate the camera when we move the mouse
+				camera.rotate({mouse->delta.y * 0.002, mouse->delta.x * 0.002});
+			}
 		}
 
 		//handle keyboard input
-		float movDelta = loop.getLastTickTime() * 30.0f;
-		auto keyb = al::GetKeyboardState();
-		if(al::IsKeyDown(keyb, ALLEGRO_KEY_W)) camera.pos += camera.forward() * movDelta;
-		if(al::IsKeyDown(keyb, ALLEGRO_KEY_S)) camera.pos -= camera.forward() * movDelta;
-		if(al::IsKeyDown(keyb, ALLEGRO_KEY_A)) camera.pos -= camera.right() * movDelta;
-		if(al::IsKeyDown(keyb, ALLEGRO_KEY_D)) camera.pos += camera.right() * movDelta;
+		float movDelta = clock.tick().delta * 30.0f;
+		auto keyb = alia::get_keyboard_state();
+		if(keyb[alia::key::W]) camera.pos += camera.forward() * movDelta;
+		if(keyb[alia::key::S]) camera.pos -= camera.forward() * movDelta;
+		if(keyb[alia::key::A]) camera.pos -= camera.right() * movDelta;
+		if(keyb[alia::key::D]) camera.pos += camera.right() * movDelta;
 
-		//clear the framebuffer (technically unnecessary since we have a skybox)
-		al::TargetBitmap.clearToColor(al::Black);
-		proj.useProjection();
+		auto frame = swapchain.begin_frame();
 
-		//render the skybox
-		al_set_render_state(ALLEGRO_DEPTH_TEST, 0);
-		al::Transform::Camera({0,0,0}, camera.forward(), {0,0,-1}).use();
-		skybox.render();
+		//clear the framebuffer (color is technically unnecessary since we have a skybox)
+		frame.clear(alia::black, 1.0f);
+		{
+			auto scene = frame.save_state();
+			auto size = frame.target_size();
+			float aspect = size.y > 0 ? float(size.x) / size.y : 1.0f;
+			// Camera::Up points down the z axis, so the projection flips y
+			// to put +z at the top of the screen
+			frame.set_projection(
+				device.perspective_vfov(78, aspect, 0.01f, 10000)
+				* alia::transform::scale(alia::vec3f(1, -1, 1)));
 
-		//render the terrain
-		al_set_render_state(ALLEGRO_DEPTH_TEST, 1);
-		al_clear_depth_buffer(1.0);
-		camera.transform().use();
+			//render the skybox
+			frame.set_view(alia::transform::look_at({0,0,0}, camera.forward(), Camera::Up));
+			skybox.render(frame);
 
-		//al::DrawIndexedPrim(terrain.vertices, terrain.indices);
-		al::DrawIndexedBuffer(terrainVB, terrainIB, rockTexture);
-		
+			//render the terrain
+			frame.set_depth(alia::depth_test_write);
+			frame.set_view(camera.transform());
+			frame.set_texture(0, rockTexture, alia::linear_wrap);
+			frame.draw_indexed(terrainVB, terrainIB);
+		}
+
 		//render the HUD
-		al_set_render_state(ALLEGRO_DEPTH_TEST, 0);
-		al::TargetBitmap.resetTransform();
-		al::TargetBitmap.resetProjection();
-		builtinFont.draw(std::format("{} fps", loop.getFPS()), al::White, {15, 15});
+		alia::draw_text({
+			.target = frame,
+			.glyphs = glyphs,
+			.text = std::format("{:.0f} fps", displayedFPS),
+			.texture_slot = 0,
+			.position = {15, 15}
+		});
 
-		al::CurrentDisplay.flip();
-	};
-
-	//rotate the camera when we move the mouse
-	loop.eventDispatcher.setEventTypeHandler(ALLEGRO_EVENT_MOUSE_AXES, [&](const ALLEGRO_EVENT& ev){
-		al::Vec2f delta(ev.mouse.dx, ev.mouse.dy);
-		camera.rotate((delta * 0.002).transposed());
-	});
-
-	loop.run();
+		frame.present();
+		if(fps.count_frame())
+			displayedFPS = fps.interval().fps();
+	}
 }

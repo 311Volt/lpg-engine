@@ -4,6 +4,8 @@
 
 #include "data.hpp"
 
+#include <format>
+
 
 
 namespace lpg {
@@ -27,14 +29,14 @@ namespace lpg {
             [](bool b) -> std::string {
                 return std::string(b ? "true" : "false");
             },
-            [](al::VectorType auto vec) -> std::string {
-                using VecType = std::remove_cvref_t<decltype(vec)>;
-                int size = VecType::NumElements;
-                std::string result;
-                for (int i=0; i<size; i++) {
-                    result += std::format("{}{}", vec[i], (i<size-1) ? "," : "");
-                }
-                return result;
+            []<typename T>(const alia::vec2<T>& v) -> std::string {
+                return std::format("{},{}", v.x, v.y);
+            },
+            []<typename T>(const alia::vec3<T>& v) -> std::string {
+                return std::format("{},{},{}", v.x, v.y, v.z);
+            },
+            []<typename T>(const alia::vec4<T>& v) -> std::string {
+                return std::format("{},{},{},{}", v.x, v.y, v.z, v.w);
             },
             [](const std::string& str) -> std::string {
                 return str;

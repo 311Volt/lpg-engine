@@ -8,6 +8,8 @@
 #include <memory>
 #include <vector>
 
+#include "assets.hpp"
+
 namespace lpg {
 
 

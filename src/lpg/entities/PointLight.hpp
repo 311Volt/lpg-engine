@@ -8,12 +8,12 @@
 #ifndef LPG_ENGINE_SRC_LPG_ENTITIES_POINTLIGHT_HPP_
 #define LPG_ENGINE_SRC_LPG_ENTITIES_POINTLIGHT_HPP_
 
-#include <axxegro/com/math/math.hpp>
+#include <alia/core/vec.hpp>
 
 namespace lpg {
     struct PointLightEntity: BaseEntity {
-        al::Vec3f position;
-        al::Vec3f color;
+        alia::vec3f position;
+        alia::vec3f color;
         double intensity;
     };
 }

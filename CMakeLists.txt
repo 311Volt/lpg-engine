@@ -1,9 +1,5 @@
-cmake_minimum_required(VERSION 3.11)
+cmake_minimum_required(VERSION 3.16)
 project(lpg_engine VERSION 0.1.0)
-
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 
 if (NOT DEFINED LPG_ENGINE_MASTER_PROJECT)
     set(LPG_ENGINE_MASTER_PROJECT OFF)
@@ -12,33 +8,36 @@ if (NOT DEFINED LPG_ENGINE_MASTER_PROJECT)
     endif ()
 endif ()
 
-file(GLOB_RECURSE LPG_ENGINE_SOURCES "src/*.cpp" "src/*.hpp")
+option(LPG_ENGINE_BUILD_DEMO "Build the demo program" ON)
+
+add_subdirectory("deps")
+
+# Set after the dependencies, so it does not apply to their sources.
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+file(GLOB_RECURSE LPG_ENGINE_SOURCES CONFIGURE_DEPENDS "src/*.cpp" "src/*.hpp")
 add_library(lpg_engine ${LPG_ENGINE_SOURCES})
 target_include_directories(lpg_engine PUBLIC "src")
 
-find_package(Bullet REQUIRED)
-target_include_directories(lpg_engine
-        PUBLIC ${BULLET_INCLUDE_DIRS}
-        PUBLIC "reflect"
-        PUBLIC "mph"
+foreach(dependency ALIA ASSIMP BULLET3 ENTT MPH REFLECT)
+    if(NOT LPG_ENGINE_DEP_${dependency}_ENABLE)
+        message(FATAL_ERROR "LPG Engine requires ${dependency}; set LPG_ENGINE_DEP_${dependency}_ENABLE=ON")
+    endif()
+endforeach()
+
+target_link_libraries(lpg_engine
+        PUBLIC
+            alia
+            lpg_engine_dep_bullet3
+            EnTT::EnTT
+            lpg_engine_dep_mph
+            lpg_engine_dep_reflect
+        PRIVATE
+            assimp::assimp
 )
-target_link_libraries(lpg_engine PUBLIC ${BULLET_LIBRARIES})
 
-find_package(entt REQUIRED)
-target_link_libraries(lpg_engine PUBLIC EnTT::EnTT)
-
-find_package(assimp REQUIRED)
-target_link_libraries(lpg_engine PRIVATE assimp::assimp)
-
-if(NOT TARGET axxegro)
-    option(AXXEGRO_MASTER_PROJECT OFF)
-    add_subdirectory(axxegro)
-endif ()
-
-get_target_property(debug axxegro INTERFACE_INCLUDE_DIRECTORIES)
-
-if(NOT LPG_ENGINE_MASTER_PROJECT)
+if(LPG_ENGINE_BUILD_DEMO)
     add_subdirectory("demo")
 endif ()
-
-target_link_libraries(lpg_engine PUBLIC axxegro)

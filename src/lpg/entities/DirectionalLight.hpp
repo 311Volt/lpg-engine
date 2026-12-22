@@ -8,12 +8,12 @@
 #ifndef LPG_ENGINE_SRC_LPG_ENTITIES_DIRECTIONALLIGHT_HPP_
 #define LPG_ENGINE_SRC_LPG_ENTITIES_DIRECTIONALLIGHT_HPP_
 
-#include <axxegro/com/math/math.hpp>
+#include <alia/core/vec.hpp>
 
 namespace lpg {
     struct DirectionalLightEntity: BaseEntity {
-        al::Vec3f direction;
-        al::Vec3f color;
+        alia::vec3f direction;
+        alia::vec3f color;
         double intensity;
     };
 }

@@ -14,9 +14,9 @@ namespace lpg {
     };
 
     struct Character: BaseEntity {
-        al::Vec3f position;
-        al::Vec3f scale;
-        al::Vec3f eyesOffset;
+        alia::vec3f position;
+        alia::vec3f scale;
+        alia::vec3f eyesOffset;
 
         LPG_MESSAGE_HANDLER(DupaMessage);
         void msg(DupaMessage msg) {

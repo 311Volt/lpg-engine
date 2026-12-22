@@ -2,7 +2,7 @@
 
 #include <entt/entt.hpp>
 #include <assimp/Importer.hpp>
-#include <bullet/btBulletDynamicsCommon.h>
+#include <btBulletDynamicsCommon.h>
 #include <lpg/lpg.hpp>
 
 #include <lpg/util/StridedSpan.hpp>
@@ -32,7 +32,7 @@ void say_hello(){
     lpg::Registry registry;
     struct {
         struct {
-            al::Vec2i resolution = {800, 600};
+            alia::vec2i resolution = {800, 600};
             int depth = 32;
             float refreshRate = 60.0;
         } videomode;

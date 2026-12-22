@@ -1,10 +1,25 @@
 # LPG Engine
 
-A simple C++23 game engine made with [axxegro](https://github.com/311Volt/axxegro).
+A simple C++23 game engine made with [alia](https://github.com/311Volt/alia).
 It targets old hardware (OpenGL 2.1 / DX9) and is designed to power relatively unsophisticated 2D and 3D games.
 
 ## Status
 WIP. The overall architecture concept is mostly complete and coding has begun.
+
+## Building
+
+Third-party libraries are pinned as Git submodules and built from their CMake
+projects. Initialize the dependencies before configuring:
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build
+cmake --build build
+```
+
+This also builds the demo, `lpg_engine_demo`; pass `-DLPG_ENGINE_BUILD_DEMO=OFF`
+to skip it. Dependency options and pinned versions are documented in
+[deps/README.md](deps/README.md).
 
 ## Goals
 

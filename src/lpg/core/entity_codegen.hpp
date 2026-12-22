@@ -17,8 +17,8 @@
 #include "message.hpp"
 #include "entity.hpp"
 
-#include <axxegro/com/math/math.hpp>
-#include <axxegro/core/Transform.hpp>
+#include <alia/core/vec.hpp>
+#include <alia/gfx/transform.hpp>
 
 namespace lpg {
 
@@ -61,60 +61,65 @@ namespace lpg {
 
 
         template<typename TEntity>
-        al::Vec3f EntGetPosition(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, position, al::Vec3f{});
+        alia::vec3f EntGetPosition(const TEntity& entity) {
+            return LPG_DATA_MEMBER_OR_DEFAULT(entity, position, alia::vec3f{});
         }
 
         template<typename TEntity>
-        al::Vec3f EntGetLocalPosition(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localPosition, al::Vec3f{});
+        alia::vec3f EntGetLocalPosition(const TEntity& entity) {
+            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localPosition, alia::vec3f{});
         }
 
         template<typename TEntity>
-        al::Vec3f EntGetScale(const TEntity& entity) {
-            static constexpr al::Vec3f defaultScale {1,1,1};
+        alia::vec3f EntGetScale(const TEntity& entity) {
+            static constexpr alia::vec3f defaultScale {1,1,1};
             return LPG_DATA_MEMBER_OR_DEFAULT(entity, scale, defaultScale);
         }
 
         template<typename TEntity>
-        al::Vec3f EntGetLocalScale(const TEntity& entity) {
-            static constexpr al::Vec3f defaultScale {1,1,1};
+        alia::vec3f EntGetLocalScale(const TEntity& entity) {
+            static constexpr alia::vec3f defaultScale {1,1,1};
             return LPG_DATA_MEMBER_OR_DEFAULT(entity, localScale, defaultScale);
         }
 
         template<typename TEntity>
-        al::Vec3f EntGetRotation(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, rotation, al::Vec3f{});
+        alia::vec3f EntGetRotation(const TEntity& entity) {
+            return LPG_DATA_MEMBER_OR_DEFAULT(entity, rotation, alia::vec3f{});
         }
 
         template<typename TEntity>
-        al::Vec3f EntGetLocalRotation(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localRotation, al::Vec3f{});
+        alia::vec3f EntGetLocalRotation(const TEntity& entity) {
+            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localRotation, alia::vec3f{});
+        }
+
+        /* Appends rotations about x, then y, then z. Angles are in radians. */
+        inline void RotateByEuler(alia::transform& transform, alia::vec3f angles) {
+            transform.then_rotate_x(angles.x).then_rotate_y(angles.y).then_rotate_z(angles.z);
         }
 
         template<typename TEntity>
-        void EntApplyTransform(const TEntity& entity, al::Transform& transform) {
+        void EntApplyTransform(const TEntity& entity, alia::transform& transform) {
             if constexpr(reflect::has_member_name<TEntity, "rotation">) {
-                transform.rotate(EntGetRotation(entity));
+                RotateByEuler(transform, EntGetRotation(entity));
             }
             if constexpr(reflect::has_member_name<TEntity, "scale">) {
-                transform.scale(EntGetScale(entity));
+                transform.then_scale(EntGetScale(entity));
             }
             if constexpr(reflect::has_member_name<TEntity, "position">) {
-                transform.translate(EntGetPosition(entity));
+                transform.then_translate(EntGetPosition(entity));
             }
         }
 
         template<typename TEntity>
-        void EntApplyLocalTransform(const TEntity& entity, al::Transform& transform) {
+        void EntApplyLocalTransform(const TEntity& entity, alia::transform& transform) {
             if constexpr(reflect::has_member_name<TEntity, "rotation">) {
-                transform.rotate(EntGetLocalRotation(entity));
+                RotateByEuler(transform, EntGetLocalRotation(entity));
             }
             if constexpr(reflect::has_member_name<TEntity, "scale">) {
-                transform.scale(EntGetLocalScale(entity));
+                transform.then_scale(EntGetLocalScale(entity));
             }
             if constexpr(reflect::has_member_name<TEntity, "position">) {
-                transform.translate(EntGetLocalPosition(entity));
+                transform.then_translate(EntGetLocalPosition(entity));
             }
         }
 
@@ -158,24 +163,24 @@ namespace lpg {
             *entity1Ptr = std::move(*entity2Ptr);
         };
         
-        result.getPosition = [](void* entity) -> al::Vec3f {
+        result.getPosition = [](void* entity) -> alia::vec3f {
             return detail::EntGetPosition(*static_cast<const TEntity*>(entity));
         };
-        result.getLocalPosition = [](void* entity) -> al::Vec3f {
+        result.getLocalPosition = [](void* entity) -> alia::vec3f {
             return detail::EntGetLocalPosition(*static_cast<const TEntity*>(entity));
         };
 
-        result.getScale = [](void* entity) -> al::Vec3f {
+        result.getScale = [](void* entity) -> alia::vec3f {
             return detail::EntGetScale(*static_cast<const TEntity*>(entity));
         };
-        result.getLocalScale = [](void* entity) -> al::Vec3f {
+        result.getLocalScale = [](void* entity) -> alia::vec3f {
             return detail::EntGetLocalScale(*static_cast<const TEntity*>(entity));
         };
 
-        result.getRotation = [](void* entity) -> al::Vec3f {
+        result.getRotation = [](void* entity) -> alia::vec3f {
             return detail::EntGetRotation(*static_cast<const TEntity*>(entity));
         };
-        result.getLocalRotation = [](void* entity) -> al::Vec3f {
+        result.getLocalRotation = [](void* entity) -> alia::vec3f {
             return detail::EntGetLocalRotation(*static_cast<const TEntity*>(entity));
         };
 
@@ -184,12 +189,12 @@ namespace lpg {
             return LPG_DATA_MEMBER_OR_DEFAULT(*entityPtr, id, -1);
         };
 
-        result.accumulateTransform = [](void* entity, al::Transform& transform) {
+        result.accumulateTransform = [](void* entity, alia::transform& transform) {
             TEntity* entityPtr = static_cast<TEntity*>(entity);
             detail::EntApplyTransform(*entityPtr, transform);
         };
 
-        result.accumulateLocalTransform = [](void* entity, al::Transform& transform) {
+        result.accumulateLocalTransform = [](void* entity, alia::transform& transform) {
             TEntity* entityPtr = static_cast<TEntity*>(entity);
             detail::EntApplyLocalTransform(*entityPtr, transform);
         };

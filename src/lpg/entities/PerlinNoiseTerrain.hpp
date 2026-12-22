@@ -7,11 +7,13 @@
 
 #include <string>
 
+#include <alia/core/vec.hpp>
+
 namespace lpg {
 
     struct PerlinNoiseTerrain {
 
-        al::Vec3f position{}, scale{};
+        alia::vec3f position{}, scale{};
         uint32_t seed {};
 
         int numOctaves = 8;

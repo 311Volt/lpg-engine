@@ -1,9 +1,18 @@
-[submodule "axxegro"]
-	path = axxegro
-	url = https://github.com/311Volt/axxegro.git
 [submodule "reflect"]
-	path = reflect
+	path = deps/reflect
 	url = https://github.com/qlibs/reflect
 [submodule "mph"]
-	path = mph
+	path = deps/mph
 	url = https://github.com/qlibs/mph
+[submodule "deps/alia"]
+	path = deps/alia
+	url = https://github.com/311Volt/alia
+[submodule "deps/bullet3"]
+	path = deps/bullet3
+	url = https://github.com/bulletphysics/bullet3
+[submodule "deps/entt"]
+	path = deps/entt
+	url = https://github.com/skypjack/entt
+[submodule "deps/assimp"]
+	path = deps/assimp
+	url = https://github.com/assimp/assimp

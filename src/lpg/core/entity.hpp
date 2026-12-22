@@ -7,8 +7,8 @@
 
 #include <string_view>
 #include <memory>
-#include <axxegro/com/math/math.hpp> //TODO get rid of this dependency eventually
-#include <axxegro/core/Transform.hpp>
+#include <alia/core/vec.hpp> //TODO get rid of this dependency eventually
+#include <alia/gfx/transform.hpp>
 
 #include "data.hpp"
 
@@ -83,14 +83,14 @@ namespace lpg {
         void (*move)(void*, void*);
         void (*copy)(void*, void*);
 
-        al::Vec3f (*getPosition)(void*);
-        al::Vec3f (*getRotation)(void*);
-        al::Vec3f (*getScale)(void*);
-        al::Vec3f (*getLocalPosition)(void*);
-        al::Vec3f (*getLocalRotation)(void*);
-        al::Vec3f (*getLocalScale)(void*);
-        void (*accumulateTransform)(void*, al::Transform&);
-        void (*accumulateLocalTransform)(void*, al::Transform&);
+        alia::vec3f (*getPosition)(void*);
+        alia::vec3f (*getRotation)(void*);
+        alia::vec3f (*getScale)(void*);
+        alia::vec3f (*getLocalPosition)(void*);
+        alia::vec3f (*getLocalRotation)(void*);
+        alia::vec3f (*getLocalScale)(void*);
+        void (*accumulateTransform)(void*, alia::transform&);
+        void (*accumulateLocalTransform)(void*, alia::transform&);
 
         std::vector<int32_t> (*getChildrenIds)(void*);
         int32_t (*getParentId)(void*);
@@ -153,8 +153,8 @@ namespace lpg {
         EntityID id;
         EntityID parentId;
 
-        al::Vec3f position{}, rotation{}, scale{1,1,1};
-        al::Vec3f localPosition{}, localRotation{}, localScale{1,1,1};
+        alia::vec3f position{}, rotation{}, scale{1,1,1};
+        alia::vec3f localPosition{}, localRotation{}, localScale{1,1,1};
     };
 
 

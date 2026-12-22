@@ -11,7 +11,8 @@
 #include <string>
 #include <thread>
 
-#include <axxegro/axxegro.hpp>
+#include <cstddef>
+#include <cstdint>
 
 namespace lpg {
 
