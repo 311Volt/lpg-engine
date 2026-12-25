@@ -9,16 +9,15 @@
 
 namespace lpg {
 
-    struct DupaMessage {
+    struct LPG_MESSAGE DupaMessage {
         float amount;
     };
 
-    struct Character: BaseEntity {
+    struct LPG_ENTITY Character: BaseEntity {
         alia::vec3f position;
         alia::vec3f scale;
         alia::vec3f eyesOffset;
 
-        LPG_MESSAGE_HANDLER(DupaMessage);
         void msg(DupaMessage msg) {
             position.y += msg.amount;
         }

@@ -27,6 +27,8 @@ namespace lpg {
         template<typename T>
             requires std::is_aggregate_v<T>
         void registerValue(const std::string& key, T& value) {
+            static_assert(Reflected<T>,
+                "No metadata for this type: annotate it with LPG_REFLECT and include its .gen.hpp");
             refl::for_each_decl<T>([&](auto I) {
                 std::string subkey = std::format("{}.{}", key, refl::member_name<I, T>());
                 auto& subvalue = refl::get<I, T&>(value);

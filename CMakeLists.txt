@@ -9,6 +9,7 @@ if (NOT DEFINED LPG_ENGINE_MASTER_PROJECT)
 endif ()
 
 option(LPG_ENGINE_BUILD_DEMO "Build the demo program" ON)
+option(LPG_ENGINE_BUILD_TESTS "Build the tests" ${LPG_ENGINE_MASTER_PROJECT})
 
 # the static dependencies end up inside the lpg_engine shared library
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -19,6 +20,8 @@ add_subdirectory("deps")
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LpgCodegen.cmake")
 
 file(GLOB_RECURSE LPG_ENGINE_SOURCES CONFIGURE_DEPENDS "src/*.cpp" "src/*.hpp")
 # Shared so that the executable and all plugins see the same type registries.
@@ -32,7 +35,7 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32)
 endif()
 target_include_directories(lpg_engine PUBLIC "src")
 
-foreach(dependency ALIA ASSIMP BULLET3 MPH REFLECT)
+foreach(dependency ALIA ASSIMP BULLET3 MPH)
     if(NOT LPG_ENGINE_DEP_${dependency}_ENABLE)
         message(FATAL_ERROR "LPG Engine requires ${dependency}; set LPG_ENGINE_DEP_${dependency}_ENABLE=ON")
     endif()
@@ -43,11 +46,22 @@ target_link_libraries(lpg_engine
             alia
             lpg_engine_dep_bullet3
             lpg_engine_dep_mph
-            lpg_engine_dep_reflect
         PRIVATE
             assimp::assimp
             ${CMAKE_DL_LIBS}
 )
+
+# the messages in message.hpp are registered by MessageRegistry itself
+lpg_generate_reflection(lpg_engine
+        BASE_DIR src
+        HEADERS "src/lpg/entities/*.hpp" "src/lpg/core/message.hpp" "src/lpg/example_config.hpp"
+        NO_REGISTER "src/lpg/core/message.hpp"
+)
+
+if(LPG_ENGINE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory("tests/codegen")
+endif ()
 
 if(LPG_ENGINE_BUILD_DEMO)
     add_subdirectory("demo")

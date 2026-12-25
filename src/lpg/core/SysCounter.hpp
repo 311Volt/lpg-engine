@@ -7,7 +7,6 @@
 
 #include <array>
 #include <bitset>
-#include <reflect>
 #include <utility>
 
 namespace lpg {
@@ -36,9 +35,14 @@ namespace lpg {
         MAX
     };
 
+    /* In the order of SysFreq. */
+    inline constexpr std::array SysFreqDivisions {
+        1, 2, 3, 5, 7, 11, 13, 19, 29, 37, 67, 131, 257, 521, 1031, 2053, 4099, 8201
+    };
+    static_assert(SysFreqDivisions.size() == std::to_underlying(SysFreq::MAX));
+
     inline constexpr int SysFreqToDivision(SysFreq freq) {
-        std::string_view name = reflect::enum_name(freq);
-        return (name[3]-'0')*1000 + (name[4]-'0')*100 + (name[5]-'0')*10 + (name[6]-'0');
+        return SysFreqDivisions[std::to_underlying(freq)];
     }
 
     static_assert(SysFreqToDivision(SysFreq::Div0029_12Hz41) == 29);

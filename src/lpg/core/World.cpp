@@ -5,7 +5,7 @@
 #include "World.hpp"
 #include "SysCounter.hpp"
 #include "entity.hpp"
-#include "message.hpp"
+#include <lpg/core/message.gen.hpp>
 #include "../util/ArrayMap.hpp"
 
 #include <array>

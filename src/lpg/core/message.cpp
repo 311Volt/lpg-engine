@@ -2,7 +2,7 @@
 // Created by volt on 12/22/2024.
 //
 
-#include "message.hpp"
+#include <lpg/core/message.gen.hpp>
 
 namespace lpg {
 

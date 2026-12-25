@@ -8,7 +8,6 @@
 #ifndef LPG_ENGINE_SRC_LPG_CORE_ENTITY_CODEGEN_HPP_
 #define LPG_ENGINE_SRC_LPG_CORE_ENTITY_CODEGEN_HPP_
 
-#include <reflect>
 #include <ranges>
 #include <vector>
 #include <typeindex>
@@ -42,6 +41,7 @@ namespace lpg {
                 using FieldType = refl::member_type<I, TEntity>;
 
                 if constexpr(refl::has_member_attr<IsComponent, I, TEntity>() || requires{typename FieldType::IsEntity;}) {
+                    static_assert(Reflected<FieldType>, "Components must be LPG_ENTITY types with their .gen.hpp included");
                     int fieldOffset = baseOffset + refl::member_offset<I, TEntity>();
                     result.push_back(ComponentInfo {
                         .entityTypeId = GetEntityTypeId<FieldType>(),
@@ -101,26 +101,26 @@ namespace lpg {
 
         template<typename TEntity>
         void EntApplyTransform(const TEntity& entity, alia::transform& transform) {
-            if constexpr(reflect::has_member_name<TEntity, "rotation">) {
+            if constexpr(requires { entity.rotation; }) {
                 RotateByEuler(transform, EntGetRotation(entity));
             }
-            if constexpr(reflect::has_member_name<TEntity, "scale">) {
+            if constexpr(requires { entity.scale; }) {
                 transform.then_scale(EntGetScale(entity));
             }
-            if constexpr(reflect::has_member_name<TEntity, "position">) {
+            if constexpr(requires { entity.position; }) {
                 transform.then_translate(EntGetPosition(entity));
             }
         }
 
         template<typename TEntity>
         void EntApplyLocalTransform(const TEntity& entity, alia::transform& transform) {
-            if constexpr(reflect::has_member_name<TEntity, "localRotation">) {
+            if constexpr(requires { entity.localRotation; }) {
                 RotateByEuler(transform, EntGetLocalRotation(entity));
             }
-            if constexpr(reflect::has_member_name<TEntity, "localScale">) {
+            if constexpr(requires { entity.localScale; }) {
                 transform.then_scale(EntGetLocalScale(entity));
             }
-            if constexpr(reflect::has_member_name<TEntity, "localPosition">) {
+            if constexpr(requires { entity.localPosition; }) {
                 transform.then_translate(EntGetLocalPosition(entity));
             }
         }
@@ -136,6 +136,36 @@ namespace lpg {
             }
         }
 
+        template<typename TEntity, typename TMessage>
+        void AddMessageHandler(EntityInterface& result) {
+            const int messageTypeId = GetMessageTypeId<TMessage>();
+
+            result.sendMessage[messageTypeId] = [](World& world, const void* vpMsg, void* vpEnt) {
+                InvokeHandler(world, *static_cast<TEntity*>(vpEnt), *static_cast<const TMessage*>(vpMsg));
+            };
+            result.sendMessageToMany[messageTypeId] = [](World& world, const void* vpMsg, TypeErasedStridedSpan tssEntities) {
+                const auto& message = *static_cast<const TMessage*>(vpMsg);
+                auto entities = tssEntities.interpretAs<TEntity>();
+
+                for (auto& entity : entities) {
+                    InvokeHandler(world, entity, message);
+                }
+            };
+            result.sendMessageToManyContiguous[messageTypeId] = [](World& world, const void* vpMsg, void* vpArrEnt, size_t arrSize) {
+                const auto& message = *static_cast<const TMessage*>(vpMsg);
+                TEntity* firstEntity = static_cast<TEntity*>(vpArrEnt);
+
+                for (auto& entity : std::span {firstEntity, arrSize}) {
+                    InvokeHandler(world, entity, message);
+                }
+            };
+        }
+
+        template<typename TEntity, typename... TMessages>
+        void AddMessageHandlers(EntityInterface& result, TypeList<TMessages...>) {
+            (AddMessageHandler<TEntity, TMessages>(result), ...);
+        }
+
         template<typename TEntity>
         EntityInterface GenerateEntityInterface();
 
@@ -146,10 +176,10 @@ namespace lpg {
     /* Every message type the entity handles, and every component type it embeds, must already be registered. */
     template<typename TEntity>
     inline EntityInterface CreateEntityInterface() {
-        static_assert(not refl::has_raw_array_member<TEntity>(),
-            "Entities cannot have raw array members (use std::array) or more than 64 members");
-        // skipped for rejected types, so that the message above is not buried in reflection errors
-        if constexpr(not refl::has_raw_array_member<TEntity>()) {
+        static_assert(Reflected<TEntity>,
+            "No metadata for this type: annotate it with LPG_ENTITY and include its .gen.hpp");
+        // skipped for rejected types, so that the message above is not buried in other errors
+        if constexpr(Reflected<TEntity>) {
             return detail::GenerateEntityInterface<TEntity>();
         } else {
             return {};
@@ -160,7 +190,7 @@ namespace lpg {
     inline EntityInterface detail::GenerateEntityInterface() {
         EntityInterface result {};
 
-        result.name = reflect::type_name<TEntity>();
+        result.name = refl::type_name<TEntity>();
 
         result.entitySize = sizeof(TEntity);
         result.entityAlign = alignof(TEntity);
@@ -228,45 +258,7 @@ namespace lpg {
         };
 
 
-        std::apply([&](auto&&... tpl) {
-            ([&]<typename T>(T&&) {
-                using ArgT = std::remove_cvref_t<T>;
-                if constexpr(requires{typename ArgT::LPGHandlesMessageTag;}) {
-                    using MessageType = typename ArgT::Type;
-                    const int messageTypeId = detail::GetMessageTypeId<MessageType>();
-                    if (result.sendMessage.contains(messageTypeId)) {
-                        throw std::runtime_error(
-                            "LPG_MESSAGE_HANDLER must appear exactly once for each message type, however, a duplicate was detected for "
-                            + std::string(reflect::type_name<MessageType>())
-                            + " when generating code for the entity "
-                            + std::string(reflect::type_name<TEntity>())
-                        );
-                    }
-
-                    result.sendMessage[messageTypeId] = [](World& world, const void* vpMsg, void* vpEnt) {
-                        detail::InvokeHandler(
-                            world, *static_cast<TEntity*>(vpEnt), *static_cast<const MessageType*>(vpMsg));
-                    };
-                    result.sendMessageToMany[messageTypeId] = [](World& world, const void* vpMsg, TypeErasedStridedSpan tssEntities) {
-                        const auto& message = *static_cast<const MessageType*>(vpMsg);
-                        auto entities = tssEntities.interpretAs<TEntity>();
-
-                        for (auto& entity : entities) {
-                            detail::InvokeHandler(world, entity, message);
-                        }
-                    };
-                    result.sendMessageToManyContiguous[messageTypeId] = [](World& world, const void* vpMsg, void* vpArrEnt, size_t arrSize) {
-                        const auto& message = *static_cast<const MessageType*>(vpMsg);
-                        TEntity* firstEntity = static_cast<TEntity*>(vpArrEnt);
-
-                        for (auto& entity : std::span {firstEntity, arrSize}) {
-                            detail::InvokeHandler(world, entity, message);
-                        }
-                    };
-
-                }
-            }(tpl), ...);
-        }, refl::all_type_tags<TEntity>());
+        detail::AddMessageHandlers<TEntity>(result, typename TypeMeta<TEntity>::Handles{});
 
         return result;
     }

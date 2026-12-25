@@ -8,10 +8,11 @@
 #include <string>
 
 #include <alia/core/vec.hpp>
+#include "../core/entity.hpp"
 
 namespace lpg {
 
-    struct PerlinNoiseTerrain {
+    struct LPG_ENTITY PerlinNoiseTerrain {
 
         alia::vec3f position{}, scale{};
         uint32_t seed {};

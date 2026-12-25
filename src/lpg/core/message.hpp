@@ -5,7 +5,6 @@
 #ifndef LPG_ENGINE_MESSAGE_HPP
 #define LPG_ENGINE_MESSAGE_HPP
 
-#include <reflect>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -32,14 +31,14 @@ namespace lpg {
 
         template<typename TMsg>
         int32_t registerMessageType() {
-            static_assert(not refl::has_raw_array_member<TMsg>(),
-                "Messages cannot have raw array members (use std::array) or more than 64 members");
-            return registerMessageType(reflect::type_name<TMsg>(), typeid(TMsg).name());
+            static_assert(Reflected<TMsg>,
+                "No metadata for this type: annotate it with LPG_MESSAGE and include its .gen.hpp");
+            return registerMessageType(refl::type_name<TMsg>(), typeid(TMsg).name());
         }
 
         template<typename TMsg>
         int32_t getMessageTypeId() const {
-            return getMessageTypeId(reflect::type_name<TMsg>(), typeid(TMsg).name());
+            return getMessageTypeId(refl::type_name<TMsg>(), typeid(TMsg).name());
         }
 
         int32_t registerMessageType(std::string_view name, std::string_view typeKey);
@@ -64,23 +63,23 @@ namespace lpg {
     }
 
 
-    struct PostSpawnMessage {
+    struct LPG_MESSAGE PostSpawnMessage {
         EntityDescriptor descriptor;
     };
 
-    struct PreKillMessage {
+    struct LPG_MESSAGE PreKillMessage {
         EntityDescriptor descriptor;
     };
 
-    struct UpdateMessage {
+    struct LPG_MESSAGE UpdateMessage {
         double deltaTime;
     };
 
-    struct FixedUpdateMessage {
+    struct LPG_MESSAGE FixedUpdateMessage {
         double deltaTime;
     };
 
-    struct TestMessage {
+    struct LPG_MESSAGE TestMessage {
         const double a;
     };
 

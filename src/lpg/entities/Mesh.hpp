@@ -9,10 +9,11 @@
 #define LPG_ENGINE_SRC_LPG_ENTITIES_MESH_HPP_
 #include <lpg/core/assets.hpp>
 #include <lpg/core/data.hpp>
+#include <lpg/core/entity.hpp>
 
 namespace lpg {
 
-    struct MeshEntity: BaseEntity {
+    struct LPG_ENTITY MeshEntity: BaseEntity {
         const AssetPath<AssetType::Model> path;
     };
 

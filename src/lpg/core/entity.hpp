@@ -8,7 +8,6 @@
 #include <string_view>
 #include <memory>
 #include <optional>
-#include <reflect>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -37,18 +36,6 @@ namespace lpg {
     using EntityID = uint32_t;
     using EntityVersionNumber = uint32_t;
     using EntityDescriptor = uint32_t;
-
-    namespace detail {
-        template<typename T>
-        struct HandlesMessage {
-            using LPGHandlesMessageTag = void;
-            using Type = T;
-        };
-    }
-
-
-#define LPG_MESSAGE_HANDLER(Type) \
-    LPG_NO_UNIQUE_ADDRESS ::lpg::refl::TypeTag<::lpg::detail::HandlesMessage<Type>{}> LPG_CONCAT(lpg___msg_tag_, __LINE__)
 
     struct ComponentInfo {
         int entityTypeId;
@@ -144,7 +131,7 @@ namespace lpg {
         template<typename TEntity>
         int32_t GetEntityTypeId() {
             static const int32_t id = EntityRegistry::instance().getEntityTypeId(
-                reflect::type_name<TEntity>(), typeid(TEntity).name()
+                refl::type_name<TEntity>(), typeid(TEntity).name()
             );
             return id;
         }

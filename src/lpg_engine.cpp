@@ -3,6 +3,7 @@
 #include <assimp/Importer.hpp>
 #include <btBulletDynamicsCommon.h>
 #include <lpg/lpg.hpp>
+#include <lpg/example_config.gen.hpp>
 
 #include <lpg/util/StridedSpan.hpp>
 
@@ -28,15 +29,7 @@ void say_hello(){
     return;
 
     lpg::Registry registry;
-    struct {
-        struct {
-            alia::vec2i resolution = {800, 600};
-            int depth = 32;
-            float refreshRate = 60.0;
-        } videomode;
-        bool cheats = false;
-        std::string nickname = "Player";
-    } ex;
+    lpg::example::Config ex;
     registry.registerValue("root", ex);
     registry.dump(std::cout);
 

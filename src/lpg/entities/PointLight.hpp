@@ -9,9 +9,10 @@
 #define LPG_ENGINE_SRC_LPG_ENTITIES_POINTLIGHT_HPP_
 
 #include <alia/core/vec.hpp>
+#include "../core/entity.hpp"
 
 namespace lpg {
-    struct PointLightEntity: BaseEntity {
+    struct LPG_ENTITY PointLightEntity: BaseEntity {
         alia::vec3f position;
         alia::vec3f color;
         double intensity;

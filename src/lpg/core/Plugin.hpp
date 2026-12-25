@@ -28,14 +28,14 @@ namespace lpg {
         template<typename TMessage>
         void registerMessage() {
             MessageRegistry::instance().registerMessageType<TMessage>();
-            messages_.emplace_back(reflect::type_name<TMessage>());
+            messages_.emplace_back(refl::type_name<TMessage>());
         }
 
         template<Entity TEntity>
         void registerEntity() {
             EntityRegistry::instance().registerEntityType(
-                reflect::type_name<TEntity>(), typeid(TEntity).name(), CreateEntityInterface<TEntity>());
-            entities_.emplace_back(reflect::type_name<TEntity>());
+                refl::type_name<TEntity>(), typeid(TEntity).name(), CreateEntityInterface<TEntity>());
+            entities_.emplace_back(refl::type_name<TEntity>());
         }
 
         /* Entity types first (destroying their entities), then message types, each in reverse order. */
