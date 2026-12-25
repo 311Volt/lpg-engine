@@ -136,6 +136,9 @@ namespace lpg {
             }
         }
 
+        template<typename TEntity>
+        EntityInterface GenerateEntityInterface();
+
     }
 
 
@@ -143,6 +146,18 @@ namespace lpg {
     /* Every message type the entity handles, and every component type it embeds, must already be registered. */
     template<typename TEntity>
     inline EntityInterface CreateEntityInterface() {
+        static_assert(not refl::has_raw_array_member<TEntity>(),
+            "Entities cannot have raw array members (use std::array) or more than 64 members");
+        // skipped for rejected types, so that the message above is not buried in reflection errors
+        if constexpr(not refl::has_raw_array_member<TEntity>()) {
+            return detail::GenerateEntityInterface<TEntity>();
+        } else {
+            return {};
+        }
+    }
+
+    template<typename TEntity>
+    inline EntityInterface detail::GenerateEntityInterface() {
         EntityInterface result {};
 
         result.name = reflect::type_name<TEntity>();

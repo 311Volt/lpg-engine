@@ -32,6 +32,8 @@ namespace lpg {
 
         template<typename TMsg>
         int32_t registerMessageType() {
+            static_assert(not refl::has_raw_array_member<TMsg>(),
+                "Messages cannot have raw array members (use std::array) or more than 64 members");
             return registerMessageType(reflect::type_name<TMsg>(), typeid(TMsg).name());
         }
 

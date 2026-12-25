@@ -101,7 +101,7 @@ namespace lpg {
          */
         bool erase(key_type key) {
             if (contains(key)) {
-                at_unchecked(key).reset();
+                storage_[key].reset();
                 if (key == size()-1) {
                     shrink_to_fit();
                 }
@@ -153,13 +153,15 @@ namespace lpg {
          * @brief Shrinks the storage to fit the highest populated index.
          * 
          * Removes all trailing empty slots by resizing the storage to
-         * (lastPresentIndex + 1). If the map is empty, storage is resized to 1.
+         * (lastPresentIndex + 1). If the map is empty, storage is resized to 0.
          * 
          * @note This operation is O(n) as it must scan backward to find the
          *       last populated index.
          */
         void shrink_to_fit() {
-            storage_.resize(lastPresentIndex() + 1);
+            while (not storage_.empty() && not storage_.back().has_value()) {
+                storage_.pop_back();
+            }
         }
 
 
@@ -172,15 +174,6 @@ namespace lpg {
             if (storage_.size() <= key) {
                 storage_.resize(key + 1);
             }
-        }
-
-        size_t lastPresentIndex() const {
-            for (ssize_t i = size() - 1; i >= 0; i--) {
-                if (contains(i)) {
-                    return i;
-                }
-            }
-            return 0;
         }
 
         std::vector<std::optional<TValue>> storage_;

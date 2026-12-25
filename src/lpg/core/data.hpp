@@ -10,6 +10,8 @@
 #include <string>
 #include <variant>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 
 
 #include <alia/core/vec.hpp>
@@ -194,7 +196,54 @@ namespace lpg {
                 }
             }
 
+            /* reflect cannot take apart aggregates with more members than this */
+            inline constexpr std::size_t MaxReflectedMembers = 64;
+
+            struct AnyValue {
+                template<typename T>
+                operator T() const noexcept;
+            };
+
+            template<typename T, std::size_t... I>
+            inline constexpr bool accepts_values(std::index_sequence<I...>) {
+                return requires { T{(void(I), AnyValue{})...}; };
+            }
+
+            template<typename T, std::size_t... Before, std::size_t... After>
+            inline constexpr bool accepts_braced_value(std::index_sequence<Before...>, std::index_sequence<After...>) {
+                return requires { T{(void(Before), AnyValue{})..., {AnyValue{}}, (void(After), AnyValue{})...}; };
+            }
+
+            /*
+             * N values fill T, and putting braces around the I-th one changes nothing for an ordinary member.
+             * A raw array takes the braces as its whole initializer, leaving too many values after them.
+             */
+            template<typename T, std::size_t I, std::size_t N>
+            inline constexpr bool raw_array_starts_at() {
+                return accepts_braced_value<T>(std::make_index_sequence<I>{}, std::make_index_sequence<0>{})
+                    && not accepts_braced_value<T>(std::make_index_sequence<I>{}, std::make_index_sequence<N - I - 1>{});
+            }
+
         } //namespace detail
+
+        /*
+         * Raw array members break member reflection, which counts every element as a separate member.
+         * Also true for aggregates too large to reflect, which includes those holding large arrays.
+         * Cannot see into non-aggregates, and misses arrays of length 1 (which reflect correctly).
+         */
+        template<typename T>
+        inline constexpr bool has_raw_array_member() {
+            if constexpr(not std::is_aggregate_v<T>) {
+                return false;
+            } else if constexpr(detail::accepts_values<T>(
+                    std::make_index_sequence<detail::MaxReflectedMembers + 1>{})) {
+                return true;
+            } else {
+                return []<std::size_t... I>(std::index_sequence<I...>) {
+                    return (detail::raw_array_starts_at<T, I, sizeof...(I)>() || ...);
+                }(std::make_index_sequence<reflect::size<T>()>{});
+            }
+        }
 
         template<typename T>
         inline constexpr auto num_data_members() {
