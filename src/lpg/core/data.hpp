@@ -6,12 +6,15 @@
 #define LPG_ENGINE_DATA_HPP
 
 #include <reflect>
+#include <memory>
 #include <string>
 #include <variant>
 #include <tuple>
 
 
 #include <alia/core/vec.hpp>
+
+#include "api.hpp"
 
 
 #ifdef _MSC_VER
@@ -56,8 +59,8 @@ namespace lpg {
     using DataUnit = typename detail::DataUnitTypes::DataUnitType;
     using PtrToDataUnit = typename detail::DataUnitTypes::PtrToDataUnitType;
 
-    [[nodiscard]] std::string DataUnitToStr(const DataUnit& dataUnit);
-    std::string DataUnitToStr(PtrToDataUnit dataUnit);
+    [[nodiscard]] LPG_API std::string DataUnitToStr(const DataUnit& dataUnit);
+    LPG_API std::string DataUnitToStr(PtrToDataUnit dataUnit);
      // DataUnit StrToDataUnit(const std::string_view data);
 
 
@@ -166,7 +169,7 @@ namespace lpg {
             template<int N, typename T, int X>
                 requires (X >= 0)
             inline constexpr int idx_reduced_to_real_impl() {
-                if constexpr (idx_real_to_reduced<X, T>() == N) {
+                if constexpr (is_member_data<X, T>() && idx_real_to_reduced<X, T>() == N) {
                     return X;
                 } else {
                     return idx_reduced_to_real_impl<N, T, X-1>();
@@ -225,18 +228,22 @@ namespace lpg {
 
 
         template<int N, typename T>
-        inline constexpr auto member_offset() {
-            return base_refl::offset_of<detail::idx_reduced_to_real<N, T>(), T>();
-        }
-
-        template<int N, typename T>
-        inline constexpr auto member_offset(T&&) {
-            return member_offset<N, T>();
-        }
-
-        template<int N, typename T>
         inline constexpr decltype(auto) get(T&& value) noexcept {
-            return base_refl::get<detail::idx_reduced_to_real<N, T>()>(value);
+            return base_refl::get<detail::idx_reduced_to_real<N, std::remove_cvref_t<T>>()>(value);
+        }
+
+        /* Taken from the member's address: reflect::offset_of gets it wrong for types with empty members. */
+        template<int N, typename T>
+        inline int member_offset() {
+            union Storage {
+                Storage() {}
+                ~Storage() {}
+                T object;
+            } storage;
+            return static_cast<int>(
+                reinterpret_cast<const char*>(std::addressof(get<N>(storage.object)))
+                - reinterpret_cast<const char*>(std::addressof(storage.object))
+            );
         }
 
         template<int N, typename T>

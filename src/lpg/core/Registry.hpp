@@ -15,7 +15,7 @@
 
 namespace lpg {
 
-    class Registry {
+    class LPG_API Registry {
     public:
 
         template<std::convertible_to<DataUnit> T>

@@ -6,11 +6,14 @@
 #define LPG_ENGINE_MESSAGE_HPP
 
 #include <reflect>
-#include <stdexcept>
-#include <unordered_map>
-#include <string>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <typeinfo>
 
+#include "api.hpp"
 #include "entity.hpp"
+#include "NameTable.hpp"
 
 namespace lpg {
 
@@ -19,30 +22,44 @@ namespace lpg {
         //TODO serialize & deserialize function pointers
     };
 
-    class MessageRegistry {
+    /* Process-wide. Message types are identified by their unqualified name. */
+    class LPG_API MessageRegistry {
     public:
+        static MessageRegistry& instance();
+
+        MessageRegistry(const MessageRegistry&) = delete;
+        MessageRegistry& operator=(const MessageRegistry&) = delete;
+
         template<typename TMsg>
-        int getMessageTypeId() {
-            auto type_name = reflect::type_name<TMsg>();
-            if (not messageTypeIdMap.contains(type_name)) {
-                return -1;
-            }
-            return messageTypeIdMap.at(type_name);
+        int32_t registerMessageType() {
+            return registerMessageType(reflect::type_name<TMsg>(), typeid(TMsg).name());
         }
 
         template<typename TMsg>
-        void registerMessageType() {
-            auto type_name = reflect::type_name<TMsg>();
-            if (messageTypeIdMap.contains(type_name)) {
-                throw std::runtime_error("Message type already registered: " + std::string(type_name));
-            }
-            messageTypeIdMap.insert(reflect::type_name<TMsg>());
+        int32_t getMessageTypeId() const {
+            return getMessageTypeId(reflect::type_name<TMsg>(), typeid(TMsg).name());
         }
+
+        int32_t registerMessageType(std::string_view name, std::string_view typeKey);
+        bool unregisterMessageType(std::string_view name);
+        [[nodiscard]] int32_t getMessageTypeId(std::string_view name, std::string_view typeKey) const;
+        [[nodiscard]] std::optional<int32_t> findMessageTypeId(std::string_view name) const;
 
     private:
-        std::unordered_map<std::string, int> messageTypeIdMap; //TODO move to pimpl
-        int idCounter = 0;
+        MessageRegistry();
+
+        mutable std::mutex mutex_;
+        NameTable names_ {"message type"};
     };
+
+    namespace detail {
+        /* Cached per module; every module gets the same answer from the registry. */
+        template<typename TMessage>
+        int32_t GetMessageTypeId() {
+            static const int32_t id = MessageRegistry::instance().getMessageTypeId<TMessage>();
+            return id;
+        }
+    }
 
 
     struct PostSpawnMessage {

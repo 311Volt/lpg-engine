@@ -7,15 +7,27 @@
 
 #include <string_view>
 #include <memory>
+#include <optional>
+#include <reflect>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <typeinfo>
+#include <unordered_map>
+#include <vector>
 #include <alia/core/vec.hpp> //TODO get rid of this dependency eventually
 #include <alia/gfx/transform.hpp>
 
+#include "api.hpp"
 #include "data.hpp"
+#include "NameTable.hpp"
 
 #include "../util/StridedSpan.hpp"
 #include "../util/ArrayMap.hpp"
 
 namespace lpg {
+
+    class World;
 
     struct BaseEntity {};
 
@@ -32,24 +44,7 @@ namespace lpg {
             using LPGHandlesMessageTag = void;
             using Type = T;
         };
-
-        inline int32_t EntityTypeIdCounter = 0;
-        inline int32_t MessageTypeIdCounter = 0;
-
-        template<typename TEntity>
-        int32_t GetEntityTypeId() {
-            static int32_t id = EntityTypeIdCounter++;
-            return id;
-        }
-
-        template<typename TMessage>
-        int32_t GetMessageTypeId() {
-            static int32_t id = MessageTypeIdCounter++;
-            return id;
-        }
     }
-
-
 
 
 #define LPG_MESSAGE_HANDLER(Type) \
@@ -60,6 +55,7 @@ namespace lpg {
         std::string name;
         int position;
         int offset;
+        int size;
     };
 
     struct PropertyInfo {
@@ -79,6 +75,7 @@ namespace lpg {
         std::vector<PropertyInfo> properties;
 
         void (*destroy)(void*);
+        /* swap and copy are null if the type does not support them; move constructs into raw memory */
         void (*swap)(void*, void*);
         void (*move)(void*, void*);
         void (*copy)(void*, void*);
@@ -104,11 +101,54 @@ namespace lpg {
         ArrayMap<int64_t, void(*)(void* ent, void* prop)> setProperty;
         ArrayMap<int64_t, void*(*)(void* ent)> getProperty;
 
-        ArrayMap<int64_t, void(*)(void* msg, void* ent)> sendMessage;
-        ArrayMap<int64_t, void(*)(void* msg, TypeErasedStridedSpan ent)> sendMessageToMany;
-        ArrayMap<int64_t, void(*)(void* msg, void* ent, size_t)> sendMessageToManyContiguous;
+        ArrayMap<int64_t, void(*)(World& world, const void* msg, void* ent)> sendMessage;
+        ArrayMap<int64_t, void(*)(World& world, const void* msg, TypeErasedStridedSpan ent)> sendMessageToMany;
+        ArrayMap<int64_t, void(*)(World& world, const void* msg, void* ent, size_t)> sendMessageToManyContiguous;
 
     };
+
+    /* Process-wide. Entity types are identified by their unqualified name. */
+    class LPG_API EntityRegistry {
+    public:
+        static EntityRegistry& instance();
+
+        EntityRegistry(const EntityRegistry&) = delete;
+        EntityRegistry& operator=(const EntityRegistry&) = delete;
+
+        int32_t registerEntityType(std::string_view name, std::string_view typeKey, EntityInterface entityInterface);
+
+        /* Destroys the entities of this type in every World, then frees the name. */
+        bool unregisterEntityType(std::string_view name);
+
+        [[nodiscard]] int32_t getEntityTypeId(std::string_view name, std::string_view typeKey) const;
+        [[nodiscard]] std::optional<int32_t> findEntityTypeId(std::string_view name) const;
+
+        /* Null if no type with this ID is registered. */
+        [[nodiscard]] const EntityInterface* findInterface(int32_t entityTypeId) const;
+
+    private:
+        friend class World;
+        EntityRegistry() = default;
+
+        void attachWorld(World& world);
+        void detachWorld(World& world);
+
+        mutable std::shared_mutex mutex_;
+        NameTable names_ {"entity type"};
+        std::unordered_map<int32_t, std::unique_ptr<EntityInterface>> interfaces_;
+        std::vector<World*> worlds_;
+    };
+
+    namespace detail {
+        /* Cached per module; every module gets the same answer from the registry. */
+        template<typename TEntity>
+        int32_t GetEntityTypeId() {
+            static const int32_t id = EntityRegistry::instance().getEntityTypeId(
+                reflect::type_name<TEntity>(), typeid(TEntity).name()
+            );
+            return id;
+        }
+    }
 
     template<Entity TEntity>
     struct EntityQueryResult {

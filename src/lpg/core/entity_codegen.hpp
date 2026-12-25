@@ -16,6 +16,7 @@
 #include "data.hpp"
 #include "message.hpp"
 #include "entity.hpp"
+#include "World.hpp"
 
 #include <alia/core/vec.hpp>
 #include <alia/gfx/transform.hpp>
@@ -43,10 +44,11 @@ namespace lpg {
                 if constexpr(refl::has_member_attr<IsComponent, I, TEntity>() || requires{typename FieldType::IsEntity;}) {
                     int fieldOffset = baseOffset + refl::member_offset<I, TEntity>();
                     result.push_back(ComponentInfo {
-                        .name = refl::member_name<I, TEntity>(),
-                        .offset = fieldOffset,
+                        .entityTypeId = GetEntityTypeId<FieldType>(),
+                        .name = std::string(refl::member_name<I, TEntity>()),
                         .position = I,
-                        .entityTypeId = GetEntityTypeId<TEntity>()
+                        .offset = fieldOffset,
+                        .size = sizeof(FieldType)
                     });
 
                     auto subResult = GetEntityEmbeddedComponentsInfo<FieldType>(fieldOffset);
@@ -112,14 +114,25 @@ namespace lpg {
 
         template<typename TEntity>
         void EntApplyLocalTransform(const TEntity& entity, alia::transform& transform) {
-            if constexpr(reflect::has_member_name<TEntity, "rotation">) {
+            if constexpr(reflect::has_member_name<TEntity, "localRotation">) {
                 RotateByEuler(transform, EntGetLocalRotation(entity));
             }
-            if constexpr(reflect::has_member_name<TEntity, "scale">) {
+            if constexpr(reflect::has_member_name<TEntity, "localScale">) {
                 transform.then_scale(EntGetLocalScale(entity));
             }
-            if constexpr(reflect::has_member_name<TEntity, "position">) {
+            if constexpr(reflect::has_member_name<TEntity, "localPosition">) {
                 transform.then_translate(EntGetLocalPosition(entity));
+            }
+        }
+
+
+        /* Passes the world to handlers declared as msg(World&, TMessage), otherwise calls msg(TMessage). */
+        template<typename TEntity, typename TMessage>
+        void InvokeHandler(World& world, TEntity& entity, const TMessage& message) {
+            if constexpr(requires{entity.msg(world, message);}) {
+                entity.msg(world, message);
+            } else {
+                entity.msg(message);
             }
         }
 
@@ -127,8 +140,9 @@ namespace lpg {
 
 
 
+    /* Every message type the entity handles, and every component type it embeds, must already be registered. */
     template<typename TEntity>
-    inline EntityInterface CreateEntityInterface(MessageRegistry& registry) {
+    inline EntityInterface CreateEntityInterface() {
         EntityInterface result {};
 
         result.name = reflect::type_name<TEntity>();
@@ -145,24 +159,23 @@ namespace lpg {
             std::destroy_at(entityPtr);
         };
 
-        result.swap = [](void* entity1, void* entity2) {
-            TEntity* entity1Ptr = static_cast<TEntity*>(entity1);
-            TEntity* entity2Ptr = static_cast<TEntity*>(entity2);
-            std::swap(*entity1Ptr, *entity2Ptr);
-        };
+        if constexpr(std::is_swappable_v<TEntity>) {
+            result.swap = [](void* entity1, void* entity2) {
+                using std::swap;
+                swap(*static_cast<TEntity*>(entity1), *static_cast<TEntity*>(entity2));
+            };
+        }
 
-        result.copy = [](void* entity1, void* entity2) {
-            TEntity* entity1Ptr = static_cast<TEntity*>(entity1);
-            TEntity* entity2Ptr = static_cast<TEntity*>(entity2);
-            *entity1Ptr = *entity2Ptr;
-        };
+        if constexpr(std::is_copy_assignable_v<TEntity>) {
+            result.copy = [](void* entity1, void* entity2) {
+                *static_cast<TEntity*>(entity1) = *static_cast<TEntity*>(entity2);
+            };
+        }
 
         result.move = [](void* entity1, void* entity2) {
-            TEntity* entity1Ptr = static_cast<TEntity*>(entity1);
-            TEntity* entity2Ptr = static_cast<TEntity*>(entity2);
-            *entity1Ptr = std::move(*entity2Ptr);
+            std::construct_at(static_cast<TEntity*>(entity1), std::move(*static_cast<TEntity*>(entity2)));
         };
-        
+
         result.getPosition = [](void* entity) -> alia::vec3f {
             return detail::EntGetPosition(*static_cast<const TEntity*>(entity));
         };
@@ -184,7 +197,7 @@ namespace lpg {
             return detail::EntGetLocalRotation(*static_cast<const TEntity*>(entity));
         };
 
-        result.getId = [](void* entity) {
+        result.getId = [](void* entity) -> int32_t {
             TEntity* entityPtr = static_cast<TEntity*>(entity);
             return LPG_DATA_MEMBER_OR_DEFAULT(*entityPtr, id, -1);
         };
@@ -205,11 +218,8 @@ namespace lpg {
                 using ArgT = std::remove_cvref_t<T>;
                 if constexpr(requires{typename ArgT::LPGHandlesMessageTag;}) {
                     using MessageType = typename ArgT::Type;
-                    if (registry.getMessageTypeId<MessageType>() == -1) {
-                        registry.registerMessageType<MessageType>();
-                    }
-                    int messageTypeId = registry.getMessageTypeId<MessageType>();
-                    if (result.sendMessage[messageTypeId] != nullptr) {
+                    const int messageTypeId = detail::GetMessageTypeId<MessageType>();
+                    if (result.sendMessage.contains(messageTypeId)) {
                         throw std::runtime_error(
                             "LPG_MESSAGE_HANDLER must appear exactly once for each message type, however, a duplicate was detected for "
                             + std::string(reflect::type_name<MessageType>())
@@ -218,26 +228,24 @@ namespace lpg {
                         );
                     }
 
-                    result.sendMessage[messageTypeId] = [](void* vpMsg, void* vpEnt) {
-                        TEntity* entity = static_cast<TEntity*>(vpEnt);
-                        MessageType* message = static_cast<MessageType*>(vpMsg);
-                        entity->msg(message);
+                    result.sendMessage[messageTypeId] = [](World& world, const void* vpMsg, void* vpEnt) {
+                        detail::InvokeHandler(
+                            world, *static_cast<TEntity*>(vpEnt), *static_cast<const MessageType*>(vpMsg));
                     };
-                    result.sendMessageToMany[messageTypeId] = [](void* vpMsg, TypeErasedStridedSpan tssEntities) {
-                        MessageType* message = static_cast<MessageType*>(vpMsg);
+                    result.sendMessageToMany[messageTypeId] = [](World& world, const void* vpMsg, TypeErasedStridedSpan tssEntities) {
+                        const auto& message = *static_cast<const MessageType*>(vpMsg);
                         auto entities = tssEntities.interpretAs<TEntity>();
 
                         for (auto& entity : entities) {
-                            entity->msg(message);
+                            detail::InvokeHandler(world, entity, message);
                         }
                     };
-                    result.sendMessageToManyContiguous[messageTypeId] = [](void* vpMsg, void* vpArrEnt, size_t arrSize) {
-                        MessageType* message = static_cast<MessageType*>(vpMsg);
+                    result.sendMessageToManyContiguous[messageTypeId] = [](World& world, const void* vpMsg, void* vpArrEnt, size_t arrSize) {
+                        const auto& message = *static_cast<const MessageType*>(vpMsg);
                         TEntity* firstEntity = static_cast<TEntity*>(vpArrEnt);
-                        auto entities = std::span {firstEntity, firstEntity + arrSize};
 
-                        for (auto& entity : entities) {
-                            entity->msg(message);
+                        for (auto& entity : std::span {firstEntity, arrSize}) {
+                            detail::InvokeHandler(world, entity, message);
                         }
                     };
 

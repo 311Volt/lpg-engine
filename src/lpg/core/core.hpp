@@ -11,5 +11,6 @@
 #include "Registry.hpp"
 #include "AssetManager.hpp"
 #include "World.hpp"
+#include "PluginHost.hpp"
 
 #endif //LPG_ENGINE_SRC_LPG_CORE_CORE_HPP_

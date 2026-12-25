@@ -8,11 +8,16 @@
 #include "message.hpp"
 #include "../util/ArrayMap.hpp"
 
+#include <array>
 #include <bit>
-#include <list>
+#include <deque>
+#include <format>
+#include <map>
+#include <new>
 #include <optional>
 #include <set>
-#include <unordered_map>
+#include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 
@@ -24,6 +29,14 @@ namespace lpg {
         static constexpr inline unsigned LogEntityPageSize = 8;
         static_assert(EntityPageSize == (1 << LogEntityPageSize));
 
+        struct AlignedDeleter {
+            std::align_val_t align {};
+            void operator()(std::byte* ptr) const {
+                ::operator delete(ptr, align);
+            }
+        };
+
+        /* The storage is allocated up front, so entities never move while they live. */
         struct EntityPage {
             int32_t entityTypeId;
             int32_t pageId;
@@ -36,11 +49,15 @@ namespace lpg {
 
             std::array<uint64_t, (EntityPageSize + 63) / 64> occupancy;
 
-            std::vector<std::byte> storage;
+            std::unique_ptr<std::byte, AlignedDeleter> storage;
+
+            [[nodiscard]] static uint64_t bitOf(int offset) {
+                return uint64_t{1} << (offset % 64);
+            }
 
             [[nodiscard]] std::optional<int> findFreeOffset() const {
                 for (int i = 0; i < occupancy.size(); i++) {
-                    if (int bits = std::countr_zero(occupancy[i]); bits < 64) {
+                    if (int bits = std::countr_one(occupancy[i]); bits < 64) {
                         int result = bits + i * 64;
                         if (result >= EntityPageSize) {
                             return std::nullopt;
@@ -67,13 +84,7 @@ namespace lpg {
                 }
 
                 int off = *offOpt;
-                int targetSize = (off + 1) * entityStride;
-
-                if (storage.size() < targetSize) {
-                    storage.resize(targetSize);
-                }
-
-                occupancy[off / 64] |= (1 << (off % 64));
+                occupancy[off / 64] |= bitOf(off);
                 ++numActiveEntities; //the check at the beginning guarantees that we have an empty slot here
 
                 return PageReserveEntityResult{
@@ -87,9 +98,8 @@ namespace lpg {
              * It is the caller's responsibility to destroy the entity object before calling this function.
              */
             void releaseEntity(int offset) {
-                uint64_t mask = (1 << (offset % 64));
-                if (occupancy[offset / 64] & mask) {
-                    occupancy[offset / 64] &= ~mask;
+                if (occupancy[offset / 64] & bitOf(offset)) {
+                    occupancy[offset / 64] &= ~bitOf(offset);
                     --numActiveEntities;
                 }
             }
@@ -106,11 +116,11 @@ namespace lpg {
                 if (offset < 0 || offset >= EntityPageSize) {
                     return false;
                 }
-                return occupancy[offset / 64] & (1 << (offset % 64));
+                return occupancy[offset / 64] & bitOf(offset);
             }
 
             void* entityPtr(int offset) {
-                return storage.data() + offset * entityStride;
+                return storage.get() + static_cast<size_t>(offset) * entityStride;
             }
             void* componentPtr(int offset, int componentOffset) {
                 return static_cast<std::byte*>(entityPtr(offset)) + componentOffset;
@@ -120,68 +130,67 @@ namespace lpg {
             [[nodiscard]] std::vector<std::pair<int, int>> getActiveRanges() const {
                 std::vector<std::pair<int, int>> result;
                 result.reserve(8);
-                int curBegin = 0, curEnd = 0;
-                for (int i = 0; i < occupancy.size(); i++) {
-                    uint64_t tmp = occupancy[i];
-                    int pos = 0;
-                    while (tmp != 0) {
-                        int t0 = std::countr_zero(tmp);
-                        tmp >>= t0 & 63;
-                        int t1 = std::countr_one(tmp);
-                        tmp >>= t1 & 63;
-                        if (t1 == 64) {
-                            tmp = 0;
-                        }
-
-                        int begin = pos + t0;
-                        int end = begin + t1;
-                        pos += t0 + t1;
-
-                        begin += 64 * i;
-                        end += 64 * i;
-
-                        if (curEnd == begin) {
-                            curEnd = end;
-                        } else if (curBegin != curEnd) {
-                            result.emplace_back(curBegin, curEnd);
-                            curBegin = begin;
-                            curEnd = end;
-                        }
+                for (int i = 0; i < EntityPageSize; i++) {
+                    if (not isEntityPresent(i)) {
+                        continue;
+                    }
+                    if (not result.empty() && result.back().second == i) {
+                        ++result.back().second;
+                    } else {
+                        result.emplace_back(i, i + 1);
                     }
                 }
-                if (curBegin != curEnd) {
-                    result.emplace_back(curBegin, curEnd);
-                }
-
                 return result;
             }
         };
 
+        struct ComponentLocation {
+            int pageId;
+            int componentOffset;
+            int componentSize;
+        };
+
+        struct TypeStorage {
+            std::vector<int> pages;
+            std::set<int> freePages;
+            /* where entities of this type are embedded inside other entities */
+            std::vector<ComponentLocation> components;
+        };
+
         struct WorldData {
-            std::unordered_map<std::string, int> entityTypeMap_;
+            std::vector<std::unique_ptr<EntityPage>> entityPages_; // indexed by page ID, null if unused
+            std::map<int32_t, TypeStorage> types_;
 
-            struct ComponentInfo {
-                int pageId;
-                int componentOffset;
-            };
-
-            ArrayMap<int64_t, EntityInterface> entTypeIdToInterface_;
-            ArrayMap<int64_t, EntityPage> entityPages_;
-            ArrayMap<int64_t, std::vector<int>> entTypeIdToPages_;
-            ArrayMap<int64_t, std::vector<ComponentInfo>> entCompTypeIdToPages_;
-            ArrayMap<int64_t, std::set<int>> entTypeIdToFreePages_;
             ArrayMap<int64_t, EntityDescriptor> idToDescriptor_;
             ArrayMap<int64_t, EntityID> descriptorToId_;
             ArrayMap<int64_t, EntityVersionNumber> idToVersion_;
-            ArrayMap<int64_t, std::vector<int>> msgTypeToCompatibleEntTypes_;
 
-            int maxEntityTypeId = 0;
-            int maxMsgTypeId = 0;
+            int dispatchDepth = 0;
+            std::deque<EntityDescriptor> despawnQueue;
+            std::unordered_set<EntityDescriptor> pendingDespawns;
+            std::optional<int32_t> purgingType;
 
-            std::unordered_map<std::string, int32_t> hmEntNameToId_;
-            std::unordered_map<std::string, int32_t> hmMessageTypeNameToId_;
+            /* Null if there is no live entity at this descriptor. */
+            EntityPage* findPage(EntityDescriptor descriptor) {
+                size_t pageId = descriptor / EntityPageSize;
+                if (pageId >= entityPages_.size() || not entityPages_[pageId]) {
+                    return nullptr;
+                }
+                if (not entityPages_[pageId]->isEntityPresent(descriptor % EntityPageSize)) {
+                    return nullptr;
+                }
+                return entityPages_[pageId].get();
+            }
+        };
 
-            bool initFinalized = false;
+        struct DispatchScope {
+            explicit DispatchScope(WorldData& data): data(data) {
+                ++data.dispatchDepth;
+            }
+            ~DispatchScope() {
+                --data.dispatchDepth;
+            }
+            WorldData& data;
         };
     } // namespace detail
 
@@ -196,24 +205,29 @@ namespace lpg {
         };
     }
 
-    World::World() {
-        this->worldData_ = detail::WorldData{};
+    static const EntityInterface& requireInterface(int32_t entityTypeId) {
+        const auto* interface = EntityRegistry::instance().findInterface(entityTypeId);
+        if (not interface) {
+            throw std::runtime_error(std::format("No entity type with ID {} is registered", entityTypeId));
+        }
+        return *interface;
+    }
+
+    World::World(): worldData_(std::make_unique<detail::WorldData>()) {
+        EntityRegistry::instance().attachWorld(*this);
     }
 
     World::~World() {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
+        EntityRegistry::instance().detachWorld(*this);
 
-        // Destroy all entities stored by each EntityPage.
-        // Consider during refactor: in principle, EntityPage should be responsible for this
-        for (int pageNum=0; pageNum<data.entityPages_.size(); ++pageNum) {
-            if (not data.entityPages_.contains(pageNum)) {
+        for (auto& page: worldData_->entityPages_) {
+            if (not page) {
                 continue;
             }
-            auto& page = data.entityPages_[pageNum];
-            auto& interface = data.entTypeIdToInterface_.at(page.entityTypeId);
-            for (auto [beg, end]: page.getActiveRanges()) {
+            const auto& interface = requireInterface(page->entityTypeId);
+            for (auto [beg, end]: page->getActiveRanges()) {
                 for (int i = beg; i < end; i++) {
-                    interface.destroy(page.entityPtr(i));
+                    interface.destroy(page->entityPtr(i));
                 }
             }
         }
@@ -227,38 +241,45 @@ namespace lpg {
         }
     }
 
-    void World::relocateEntity(int32_t targetDescriptor, int32_t sourceDescriptor) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
+    void World::relocateEntity(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor) {
+        auto& data = *worldData_;
 
         auto [dstPageId, dstOff] = DecomposeEntityDescriptor(targetDescriptor);
         auto [srcPageId, srcOff] = DecomposeEntityDescriptor(sourceDescriptor);
 
-        auto& dstPage = data.entityPages_.at(dstPageId);
-        auto& srcPage = data.entityPages_.at(srcPageId);
+        auto& dstPage = *data.entityPages_.at(dstPageId);
+        auto& srcPage = *data.entityPages_.at(srcPageId);
 
         assertPagesCompatible(srcPage, dstPage);
 
-        if (dstPage.isEntityPresent(dstOff)) {
+        if (dstPage.isEntityPresent(dstOff) || not srcPage.isEntityPresent(srcOff)) {
             throw std::runtime_error("invalid relocation");
         }
 
-        const auto& interface = data.entTypeIdToInterface_.at(srcPage.entityTypeId);
+        const auto& interface = requireInterface(srcPage.entityTypeId);
 
         void* dst = dstPage.entityPtr(dstOff);
         void* src = srcPage.entityPtr(srcOff);
 
         interface.move(dst, src);
         interface.destroy(src);
+
+        dstPage.occupancy[dstOff / 64] |= detail::EntityPage::bitOf(dstOff);
+        ++dstPage.numActiveEntities;
+        if (dstPage.isFull()) {
+            data.types_[dstPage.entityTypeId].freePages.erase(dstPage.pageId);
+        }
+        releaseEntity(sourceDescriptor);
     }
 
-    void World::swapEntities(int32_t targetDescriptor, int32_t sourceDescriptor) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
+    void World::swapEntities(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor) {
+        auto& data = *worldData_;
 
         auto [dstPageId, dstOff] = DecomposeEntityDescriptor(targetDescriptor);
         auto [srcPageId, srcOff] = DecomposeEntityDescriptor(sourceDescriptor);
 
-        auto& dstPage = data.entityPages_.at(dstPageId);
-        auto& srcPage = data.entityPages_.at(srcPageId);
+        auto& dstPage = *data.entityPages_.at(dstPageId);
+        auto& srcPage = *data.entityPages_.at(srcPageId);
 
         assertPagesCompatible(srcPage, dstPage);
 
@@ -266,7 +287,10 @@ namespace lpg {
             throw std::runtime_error("cannot swap with empty");
         }
 
-        const auto& interface = data.entTypeIdToInterface_.at(srcPage.entityTypeId);
+        const auto& interface = requireInterface(srcPage.entityTypeId);
+        if (not interface.swap) {
+            throw std::runtime_error("entity type '" + interface.name + "' is not swappable");
+        }
 
         void* dst = dstPage.entityPtr(dstOff);
         void* src = srcPage.entityPtr(srcOff);
@@ -275,23 +299,23 @@ namespace lpg {
     }
 
     int32_t World::createNewPage(int entityTypeId) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
+        auto& data = *worldData_;
 
-        const auto& interface = data.entTypeIdToInterface_.at(entityTypeId);
-        int32_t newPageId = data.entityPages_.size();
+        const auto& interface = requireInterface(entityTypeId);
 
-        data.entTypeIdToPages_[entityTypeId].push_back(newPageId);
-        data.entTypeIdToFreePages_[entityTypeId].insert(newPageId);
-        for (const auto& compInfo: interface.embeddedComponents) {
-            data.entCompTypeIdToPages_[compInfo.entityTypeId].push_back({
-                .pageId = newPageId,
-                .componentOffset = compInfo.offset
-            });
+        int32_t newPageId = 0;
+        while (newPageId < data.entityPages_.size() && data.entityPages_[newPageId]) {
+            ++newPageId;
         }
-        // TODO register managed components
-        // TODO create pages for managed components
+        if (newPageId == data.entityPages_.size()) {
+            data.entityPages_.emplace_back();
+        }
 
-        data.entityPages_[newPageId] = detail::EntityPage {
+        auto align = std::align_val_t(interface.entityAlign);
+        auto* storage = static_cast<std::byte*>(
+            ::operator new(static_cast<size_t>(interface.entitySize) * detail::EntityPageSize, align));
+
+        data.entityPages_[newPageId] = std::make_unique<detail::EntityPage>(detail::EntityPage {
             .entityTypeId = entityTypeId,
             .pageId = newPageId,
             .parentPage = -1,
@@ -299,16 +323,27 @@ namespace lpg {
             .entityStride = interface.entitySize,
             .numActiveEntities = 0,
             .occupancy = {},
-            .storage = {},
-        };
+            .storage = {storage, detail::AlignedDeleter{align}},
+        });
+
+        auto& typeStorage = data.types_[entityTypeId];
+        typeStorage.pages.push_back(newPageId);
+        typeStorage.freePages.insert(newPageId);
+        for (const auto& compInfo: interface.embeddedComponents) {
+            data.types_[compInfo.entityTypeId].components.push_back({
+                .pageId = newPageId,
+                .componentOffset = compInfo.offset,
+                .componentSize = compInfo.size
+            });
+        }
+        // TODO register managed components
+        // TODO create pages for managed components
 
         return newPageId;
     }
 
     int32_t World::getFreePageId(int entityTypeId) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
-
-        auto& pageSet = data.entTypeIdToFreePages_.at(entityTypeId);
+        auto& pageSet = worldData_->types_[entityTypeId].freePages;
         if (not pageSet.empty()) {
             return *pageSet.begin();
         } else {
@@ -317,88 +352,153 @@ namespace lpg {
     }
 
     detail::ReserveEntityResult World::reserveEntity(int entityTypeId) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
+        requireInterface(entityTypeId);
 
         auto pageId = getFreePageId(entityTypeId);
-        auto& page = data.entityPages_.at(pageId);
-        try {
-            auto reserveResult = page.reserveEntity().value();
-            if (page.isFull()) {
-                data.entTypeIdToFreePages_.at(entityTypeId).erase(pageId);
-            }
-            return detail::ReserveEntityResult{
-                .entity = page.entityPtr(reserveResult.offset),
-                .descriptor = static_cast<int32_t>(page.pageId * detail::EntityPageSize + reserveResult.offset)
-            };
-        } catch (const std::bad_optional_access& e) {
+        auto& page = *worldData_->entityPages_.at(pageId);
+        auto reserveResult = page.reserveEntity();
+        if (not reserveResult) {
             throw std::runtime_error("getFreePage() returned non-free page (this should never happen)");
         }
+        if (page.isFull()) {
+            worldData_->types_[entityTypeId].freePages.erase(pageId);
+        }
+        return detail::ReserveEntityResult{
+            .entity = reserveResult->entity,
+            .descriptor = static_cast<EntityDescriptor>(page.pageId * detail::EntityPageSize + reserveResult->offset)
+        };
+    }
 
+    void World::releaseEntity(EntityDescriptor descriptor) {
+        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
+        auto& page = *worldData_->entityPages_.at(pageId);
+        page.releaseEntity(offset);
+        worldData_->types_[page.entityTypeId].freePages.insert(page.pageId);
     }
 
     bool World::despawnEntity(EntityDescriptor entityDescriptor) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
+        auto& data = *worldData_;
 
-        auto [pageNum, offset] = DecomposeEntityDescriptor(entityDescriptor);
-
-        auto& page = data.entityPages_.at(pageNum);
-        auto& entInterface = data.entTypeIdToInterface_.at(pageNum);
-
-        if (page.isEntityPresent(offset)) {
-            void* p = page.entityPtr(offset);
-
-            auto preKillMessageTypeId = detail::GetMessageTypeId<PreKillMessage>();
-            PreKillMessage preKillMessage {.descriptor = entityDescriptor};
-            sendMessageImpl(page.entityTypeId, p, preKillMessageTypeId, &preKillMessage);
-
-            entInterface.destroy(p);
-            page.releaseEntity(offset);
-            if (page.numActiveEntities == detail::EntityPageSize - 1) {
-                data.entTypeIdToFreePages_.at(page.entityTypeId).insert(page.pageId);
-            }
-            return true;
+        if (not data.findPage(entityDescriptor) || not data.pendingDespawns.insert(entityDescriptor).second) {
+            return false;
         }
-        return false;
+        data.despawnQueue.push_back(entityDescriptor);
+        flushDespawns();
+        return true;
     }
 
-
-    void World::finalizeInit() {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
-
-        for (int i=0; i<data.entTypeIdToInterface_.size(); i++) {
-            if (not data.entTypeIdToInterface_.contains(i)) {
-                continue;
-            }
-            auto& interface = data.entTypeIdToInterface_.at(i);
-            for (int j=0; j<interface.sendMessage.size(); j++) {
-                if (not interface.sendMessage.contains(j)) {
-                    continue;
-                }
-                data.msgTypeToCompatibleEntTypes_[j].push_back(i);
-            }
+    void World::flushDespawns() {
+        auto& data = *worldData_;
+        if (data.dispatchDepth > 0) {
+            return;
         }
 
-        data.initFinalized = true;
+        // PreKill handlers may queue further despawns; this loop picks them up
+        detail::DispatchScope scope(data);
+        while (not data.despawnQueue.empty()) {
+            const EntityDescriptor descriptor = data.despawnQueue.front();
+            data.despawnQueue.pop_front();
+
+            auto* page = data.findPage(descriptor);
+            // entities of a type being purged have already been sent PreKill
+            if (not page || page->entityTypeId == data.purgingType) {
+                data.pendingDespawns.erase(descriptor);
+                continue;
+            }
+
+            void* entity = page->entityPtr(descriptor % detail::EntityPageSize);
+            try {
+                PreKillMessage preKillMessage {.descriptor = descriptor};
+                sendMessageImpl(page->entityTypeId, entity, detail::GetMessageTypeId<PreKillMessage>(), &preKillMessage);
+            } catch (...) {
+                data.pendingDespawns.erase(descriptor);
+                throw;
+            }
+
+            requireInterface(page->entityTypeId).destroy(entity);
+            releaseEntity(descriptor);
+            data.pendingDespawns.erase(descriptor);
+        }
+    }
+
+    void World::purgeEntityType(int32_t entityTypeId) {
+        auto& data = *worldData_;
+
+        auto typeIt = data.types_.find(entityTypeId);
+        if (typeIt == data.types_.end() || typeIt->second.pages.empty()) {
+            return;
+        }
+        // std::map nodes are stable, so this survives handlers spawning other types
+        auto& typeStorage = typeIt->second;
+        const auto& interface = requireInterface(entityTypeId);
+        const int preKillId = detail::GetMessageTypeId<PreKillMessage>();
+
+        data.purgingType = entityTypeId;
+        try {
+            {
+                detail::DispatchScope scope(data);
+                const auto pages = typeStorage.pages;
+                for (int pageId: pages) {
+                    auto& page = *data.entityPages_.at(pageId);
+                    for (auto [beg, end]: page.getActiveRanges()) {
+                        for (int i = beg; i < end; i++) {
+                            PreKillMessage preKillMessage {
+                                .descriptor = static_cast<EntityDescriptor>(pageId * detail::EntityPageSize + i)
+                            };
+                            sendMessageImpl(entityTypeId, page.entityPtr(i), preKillId, &preKillMessage);
+                        }
+                    }
+                }
+            }
+            flushDespawns();
+        } catch (...) {
+            data.purgingType.reset();
+            throw;
+        }
+        data.purgingType.reset();
+
+        for (int pageId: typeStorage.pages) {
+            auto& page = *data.entityPages_.at(pageId);
+            for (auto [beg, end]: page.getActiveRanges()) {
+                for (int i = beg; i < end; i++) {
+                    interface.destroy(page.entityPtr(i));
+                }
+            }
+            for (auto& [_, other]: data.types_) {
+                std::erase_if(other.components, [&](const auto& c) { return c.pageId == pageId; });
+            }
+            data.entityPages_[pageId].reset();
+        }
+        typeStorage.pages.clear();
+        typeStorage.freePages.clear();
+    }
+
+    bool World::isDispatching() const {
+        return worldData_->dispatchDepth > 0;
     }
 
     void World::forEachEntityImpl(int entityTypeId, void* userdata, void (*onEntity)(void* userdata, void* entBegin, void* entEnd)) {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
-        int entitySize = data.entTypeIdToInterface_.at(entityTypeId).entitySize;
+        auto& data = *worldData_;
 
-        for (auto pageId: data.entTypeIdToPages_.at(entityTypeId)) {
-            auto& page = data.entityPages_.at(pageId);
+        auto typeIt = data.types_.find(entityTypeId);
+        if (typeIt == data.types_.end()) {
+            return;
+        }
+
+        for (auto pageId: typeIt->second.pages) {
+            auto& page = *data.entityPages_.at(pageId);
             for (auto [beg, end]: page.getActiveRanges()) {
                 onEntity(userdata, page.entityPtr(beg), page.entityPtr(end));
             }
         }
 
-        for (const auto& cInfo: data.entCompTypeIdToPages_.at(entityTypeId)) {
-            auto& page = data.entityPages_.at(cInfo.pageId);
+        for (const auto& cInfo: typeIt->second.components) {
+            auto& page = *data.entityPages_.at(cInfo.pageId);
             for (auto [beg, end]: page.getActiveRanges()) {
                 //TODO optimize this (use strided spans)
                 for (int i = beg; i != end; ++i) {
-                    void* pBeg = page.componentPtr(beg, cInfo.componentOffset);
-                    void* pEnd = static_cast<char*>(pBeg) + entitySize;
+                    void* pBeg = page.componentPtr(i, cInfo.componentOffset);
+                    void* pEnd = static_cast<std::byte*>(pBeg) + cInfo.componentSize;
                     onEntity(userdata, pBeg, pEnd);
                 }
             }
@@ -406,98 +506,85 @@ namespace lpg {
 
     }
 
-    void World::registerMessageTypeImpl(const std::string& name, int messageTypeId) {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
-
-        if (data.hmMessageTypeNameToId_.contains(name)) {
-            throw std::runtime_error("Message type '" + name + "' already registered");
-        }
-        data.hmMessageTypeNameToId_[name] = messageTypeId;
-        data.maxMsgTypeId = std::max(messageTypeId + 1, data.maxMsgTypeId);
-
-        if (data.initFinalized) {
-            throw std::runtime_error("Init has been finalized earlier. No new types may be registered at this point.");
-        }
-    }
-
-    bool World::sendMessageImpl(int entTypeId, void* entity, int msgTypeId, void* msg) {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
-        const auto& interface = data.entTypeIdToInterface_.at(entTypeId);
+    bool World::sendMessageImpl(int entTypeId, void* entity, int msgTypeId, const void* msg) {
+        const auto& interface = requireInterface(entTypeId);
         if (not interface.sendMessage.contains(msgTypeId)) {
             return false;
         }
         auto sendMsgFn = interface.sendMessage.at(msgTypeId);
 
-        sendMsgFn(msg, entity);
+        {
+            detail::DispatchScope scope(*worldData_);
+            sendMsgFn(*this, msg, entity);
+        }
+        flushDespawns();
 
         return true;
     }
 
-    bool World::broadcastMessageImpl(int entTypeId, int msgTypeId, void* msg) {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
+    bool World::broadcastMessageImpl(int entTypeId, int msgTypeId, const void* msg) {
+        auto& data = *worldData_;
+
+        struct Batch {
+            void (*sendMsgFn)(World&, const void*, void*, size_t);
+            void* begin;
+            size_t count;
+        };
 
         //TODO optimization - avoid allocation here
-        std::vector<int> entTypes;
-        entTypes.push_back(entTypeId);
-        std::vector<int>& entTypesRef = entTypes;
-        if (entTypeId == -1) {
-            entTypesRef = data.msgTypeToCompatibleEntTypes_[msgTypeId];
-        }
-        bool success = false;
+        // Collected before any handler runs, so entities spawned by handlers are left out
+        std::vector<Batch> batches;
 
-        for (int entType: entTypesRef) {
-            const auto& interface = data.entTypeIdToInterface_.at(entTypeId);
-            if (not interface.sendMessageToManyContiguous.contains(msgTypeId)) {
-                continue;
-            } else {
-                success = true;
+        auto collect = [&](int32_t typeId) {
+            const auto* interface = EntityRegistry::instance().findInterface(typeId);
+            if (not interface || not interface->sendMessageToManyContiguous.contains(msgTypeId)) {
+                return;
             }
-            auto sendMsgFn = interface.sendMessageToManyContiguous.at(msgTypeId);
 
             struct Env {
-                void(*sendMsgFn)(void*, void*, size_t);
-                void* message;
+                std::vector<Batch>& batches;
+                void (*sendMsgFn)(World&, const void*, void*, size_t);
                 int entSize;
             } env = {
-                .sendMsgFn = sendMsgFn,
-                .message = msg,
-                .entSize = interface.entitySize
+                .batches = batches,
+                .sendMsgFn = interface->sendMessageToManyContiguous.at(msgTypeId),
+                .entSize = interface->entitySize
             };
 
-            forEachEntityImpl(entTypeId, &env, [](void* userdata, void* entityBegin, void* entityEnd) {
+            forEachEntityImpl(typeId, &env, [](void* userdata, void* entityBegin, void* entityEnd) {
                 Env& env = *static_cast<Env*>(userdata);
                 ptrdiff_t numEntities = (intptr_t(entityEnd) - intptr_t(entityBegin)) / env.entSize;
 
-                env.sendMsgFn(env.message, entityBegin, numEntities);
+                env.batches.push_back({env.sendMsgFn, entityBegin, static_cast<size_t>(numEntities)});
             });
+        };
 
+        if (entTypeId == -1) {
+            for (const auto& [typeId, _]: data.types_) {
+                collect(typeId);
+            }
+        } else {
+            collect(entTypeId);
         }
 
-        return success;
+        {
+            detail::DispatchScope scope(data);
+            for (const auto& batch: batches) {
+                batch.sendMsgFn(*this, msg, batch.begin, batch.count);
+            }
+        }
+        flushDespawns();
+
+        return not batches.empty();
     }
 
-    bool World::postSpawnImpl(void* entity, int32_t entityTypeId) {
-        auto postSpawnMsgTId = detail::GetMessageTypeId<PostSpawnMessage>();
-
-        PostSpawnMessage msg {.descriptor = 0}; //TODO get actual descriptor here
-        return sendMessageImpl(entityTypeId, entity, postSpawnMsgTId, &msg);
+    void World::postSpawnImpl(void* entity, int32_t entityTypeId, EntityDescriptor descriptor) {
+        PostSpawnMessage msg {.descriptor = descriptor};
+        sendMessageImpl(entityTypeId, entity, detail::GetMessageTypeId<PostSpawnMessage>(), &msg);
     }
 
     EntityVersionNumber World::getCurVersionNumOf(EntityID entId) {
-        auto& data = std::any_cast<detail::WorldData&>(worldData_);
-        return data.idToVersion_.at(entId);
+        return worldData_->idToVersion_.at(entId);
     }
 
-    void World::registerEntityTypeImpl(const EntityInterface& entityInterface, int32_t entTypeId, const std::string& name) {
-        auto& data = std::any_cast<detail::WorldData &>(worldData_);
-
-        if (data.initFinalized) {
-            throw std::runtime_error("Init has been finalized earlier. No new types may be registered at this point.");
-        }
-
-        data.maxEntityTypeId = std::max(entTypeId+1, data.maxEntityTypeId);
-
-        data.entTypeIdToInterface_[entTypeId] = entityInterface;
-        data.entityTypeMap_[name] = entTypeId;
-    }
-} // namespace lpg
+} // lpg

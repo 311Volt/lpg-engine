@@ -4,6 +4,6 @@
 
 #include "core/core.hpp"
 
-void say_hello();
+LPG_API void say_hello();
 
 #endif /* INCLUDE_LPG_LPG */
