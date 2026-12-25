@@ -30,6 +30,10 @@ static_assert(std::is_same_v<refl::member_type<2, game::Soldier>, float[4]>);
 static_assert(refl::has_member_attr<IsComponent, 1, game::Soldier>());
 static_assert(not refl::has_member_attr<IsComponent, 0, game::Health>());
 static_assert(refl::member_attr<MaxValue, 0, game::Health>().val == 100);
+static_assert(refl::member_attr<MaxValue, 1, game::Settings>().val == game::Settings::MaxVolume);
+static_assert(refl::has_member_attr<HelpText, 1, game::Settings>());
+static_assert(not refl::has_attributes<0, game::Settings>());
+static_assert(std::get<std::string_view>(refl::member_attr<DefaultValue, 0, game::Video>().value).starts_with("a default"));
 
 int main() {
     TypeRegistrar types;

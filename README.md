@@ -31,12 +31,15 @@ are looked for next to the compiler; set `LPG_CLANG` and `LPG_LIBCLANG` if they 
 struct LPG_MESSAGE Hit { int damage; };
 
 struct LPG_ENTITY Player: lpg::BaseEntity {
-    LPG_ATTR(lpg::MinValue{0}, lpg::MaxValue{100})
+    LPG_ATTRS() = {lpg::MinValue{0}, lpg::MaxValue{100}};
     int health = 100;
 
     void msg(Hit hit) { health -= hit.damage; }  // every method called msg is a handler
 };
 ```
+
+`LPG_ATTR() = x;` gives the following data member one attribute, `LPG_ATTRS() = {x, y};` several. They declare
+static members, so the IDE completes and checks them like any code. Two of them cannot share a line.
 
 `LPG_REFLECT` is for other aggregates, such as groups of config values. A game or plugin generates metadata for its
 own headers with a line in its `CMakeLists.txt`:
@@ -50,18 +53,21 @@ needed (registering it, sending a message of that type, `Registry::registerValue
 `lpg_generated/my_game.types.hpp` for all of them and `lpg::generated::register_my_game()`. A header never includes
 generated code itself.
 
-Generation happens as part of the build. To keep the output current while editing, for the IDE:
+Generation happens as part of the build. To keep the output current while editing, for the IDE, leave this running
+in a terminal of its own:
 
 ```sh
-cmake --build build --target my_game_codegen_watch
+uv run --script tools/codegen/lpg_codegen.py --watch build
 ```
+
+It covers every target of that build directory, plugins included, and picks up reconfiguration. See
+[tests/sample-plugin](tests/sample-plugin) for a plugin with types of its own.
 
 clangd needs the `compile_commands.json` of a build which has generated its files.
 
 Limits: annotated types must be named and declared in a header which compiles on its own, with public members. Class
 templates, bit-fields, reference members, anonymous unions, and base classes with data members or handlers are
-rejected. Expressions in `LPG_ATTR` are pasted into the generated code at namespace scope, so they cannot name members
-of the annotated class without qualification.
+rejected.
 
 ## Goals
 

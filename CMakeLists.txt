@@ -61,6 +61,7 @@ lpg_generate_reflection(lpg_engine
 if(LPG_ENGINE_BUILD_TESTS)
     enable_testing()
     add_subdirectory("tests/codegen")
+    add_subdirectory("tests/sample-plugin")
 endif ()
 
 if(LPG_ENGINE_BUILD_DEMO)

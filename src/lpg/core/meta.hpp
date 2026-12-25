@@ -5,7 +5,12 @@
  * Annotations read by tools/codegen/lpg_codegen.py, and the types its output is made of.
  *
  *     struct LPG_ENTITY Player {
- *         LPG_ATTR(MinValue{0}, MaxValue{100}) int health;
+ *         LPG_ATTRS() = {MinValue{0}, MaxValue{100}};
+ *         int health;
+ *
+ *         LPG_ATTR() = IsComponent{};
+ *         Inventory inventory;
+ *
  *         void msg(HitMessage hit);        // every method called msg is a message handler
  *     };
  *
@@ -23,17 +28,25 @@
     #define LPG_ANNOTATE(...)
 #endif
 
-#define LPG_STRINGIZE_HELPER(...) #__VA_ARGS__
-#define LPG_STRINGIZE(...) LPG_STRINGIZE_HELPER(__VA_ARGS__)
+#define LPG_CONCAT_HELPER(x, y) x##y
+#define LPG_CONCAT(x, y) LPG_CONCAT_HELPER(x, y)
 
 #define LPG_ENTITY LPG_ANNOTATE("lpg.entity")
 #define LPG_MESSAGE LPG_ANNOTATE("lpg.message")
 /* for aggregates which are neither, eg. a group of config values */
 #define LPG_REFLECT LPG_ANNOTATE("lpg.reflect")
 
-/* Applies to the data member which follows. The expressions are pasted into the generated code, at the
- * namespace scope of the annotated type, so they cannot name its members without qualification. */
-#define LPG_ATTR(...) LPG_ANNOTATE("lpg.attr:" LPG_STRINGIZE(__VA_ARGS__))
+/*
+ * One attribute, or several, of the data member which directly follows.
+ *
+ * Each declares an ordinary static member, so that compilers and IDEs see the expressions as code: completion
+ * works, errors are reported where they are written, and other members of the class can be named. The member
+ * is named after the line, which is how generated code refers to it, so two of them cannot share a line.
+ */
+#define LPG_ATTR() \
+    LPG_ANNOTATE("lpg.attr") static constexpr auto LPG_CONCAT(lpg_attr_, __LINE__)
+#define LPG_ATTRS() \
+    LPG_ANNOTATE("lpg.attrs") static constexpr std::tuple LPG_CONCAT(lpg_attrs_, __LINE__)
 
 namespace lpg {
 

@@ -10,7 +10,10 @@
 For every header, writes <header path relative to --base-dir>.gen.hpp into --out-dir, plus
 lpg_generated/<name>.types.hpp, which includes them all and registers the types.
 
-The arguments are written by lpg_generate_reflection() in cmake/LpgCodegen.cmake.
+The arguments are written by lpg_generate_reflection() in cmake/LpgCodegen.cmake, and the build passes them
+as @file. To keep a build directory's output current while editing:
+
+    uv run --script lpg_codegen.py --watch <build directory>
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,7 +33,8 @@ from clang import cindex
 from clang.cindex import AccessSpecifier, CursorKind, TranslationUnit, TypeKind
 
 KINDS = {"lpg.entity": "entity", "lpg.message": "message", "lpg.reflect": "reflect"}
-ATTR_PREFIX = "lpg.attr:"
+# the static members declared by LPG_ATTR and LPG_ATTRS; True if it holds a single attribute rather than a tuple
+ATTRIBUTES = {"lpg.attr": True, "lpg.attrs": False}
 
 RECORDS = {CursorKind.STRUCT_DECL, CursorKind.CLASS_DECL}
 TEMPLATES = {CursorKind.CLASS_TEMPLATE, CursorKind.CLASS_TEMPLATE_PARTIAL_SPECIALIZATION}
@@ -47,6 +52,10 @@ class CodegenError(Exception):
     pass
 
 
+class Reconfigured(Exception):
+    """CMake changed the configuration, so what was about to be written may be out of date."""
+
+
 @dataclass
 class Record:
     kind: str
@@ -54,7 +63,8 @@ class Record:
     qualified: str
     namespace: str
     header: str
-    fields: list[tuple[str, str]] = field(default_factory=list)  # (name, attribute expressions)
+    # (name, attributes), an attribute being (name of the static member, whether it is a single one)
+    fields: list[tuple[str, list[tuple[str, bool]]]] = field(default_factory=list)
     handles: list[str] = field(default_factory=list)             # qualified message type names
     deps: dict[str, str] = field(default_factory=dict)           # annotated type -> header declaring it
 
@@ -130,27 +140,46 @@ class Extractor:
             fail(cursor, f"template specializations cannot be annotated: '{cursor.spelling}'")
 
         record = Record(kind, cursor.spelling, qualified_name(cursor), "::".join(namespaces), header)
+        attributes = []  # waiting for the data member they belong to
         for child in cursor.get_children():
+            attribute = next((ATTRIBUTES[a] for a in annotations(child) if a in ATTRIBUTES), None)
+            if child.kind == CursorKind.VAR_DECL and attribute is not None:
+                attributes.append(self.attribute(record, child, single=attribute))
+                continue
+            # the type of the member may be declared along with it
+            between = RECORDS | {CursorKind.UNION_DECL, CursorKind.ENUM_DECL, CursorKind.CXX_ACCESS_SPEC_DECL,
+                                 CursorKind.ANNOTATE_ATTR, CursorKind.FIELD_DECL}
+            if attributes and child.kind not in between:
+                fail(child, "LPG_ATTR must be directly followed by a data member")
             if child.kind in RECORDS | {CursorKind.UNION_DECL} and is_anonymous_member(child):
                 fail(child, f"anonymous unions and structs are not supported (in '{record.name}')")
             elif child.kind == CursorKind.FIELD_DECL:
-                self.add_field(record, child)
+                self.add_field(record, child, attributes)
+                attributes = []
             elif child.kind == CursorKind.CXX_BASE_SPECIFIER:
                 self.check_base(record, child)
             elif (kind == "entity" and child.spelling == "msg"
                   and child.kind in (CursorKind.CXX_METHOD, CursorKind.FUNCTION_TEMPLATE)):
                 self.add_handler(record, child)
+        if attributes:
+            fail(cursor, f"'{record.name}': LPG_ATTR must be directly followed by a data member")
         self.records.append(record)
 
-    def add_field(self, record: Record, cursor):
+    def attribute(self, record: Record, cursor, single: bool) -> tuple[str, bool]:
+        if cursor.access_specifier != AccessSpecifier.PUBLIC:
+            fail(cursor, f"attributes in '{record.name}' are not public")
+        if single and "initializer_list" in cursor.type.get_canonical().spelling:
+            fail(cursor, "use LPG_ATTRS() to give several attributes")
+        return cursor.spelling, single
+
+    def add_field(self, record: Record, cursor, attributes: list[tuple[str, bool]]):
         if cursor.access_specifier != AccessSpecifier.PUBLIC:
             fail(cursor, f"'{record.name}::{cursor.spelling}' is not public")
         if cursor.is_bitfield():
             fail(cursor, f"bit-fields are not supported: '{record.name}::{cursor.spelling}'")
         if cursor.type.get_canonical().kind in REFERENCES:
             fail(cursor, f"reference members are not supported: '{record.name}::{cursor.spelling}'")
-        attributes = [a[len(ATTR_PREFIX):] for a in annotations(cursor) if a.startswith(ATTR_PREFIX)]
-        record.fields.append((cursor.spelling, ", ".join(attributes)))
+        record.fields.append((cursor.spelling, attributes))
 
         element = cursor.type.get_canonical()
         while element.kind == TypeKind.CONSTANTARRAY:
@@ -235,7 +264,8 @@ def write_if_changed(path: Path, text: str) -> bool:
 
 class Generator:
     def __init__(self, options: argparse.Namespace):
-        cindex.Config.set_library_file(options.libclang)
+        if not cindex.Config.loaded:  # once per process
+            cindex.Config.set_library_file(options.libclang)
         self.index = cindex.Index.create()
         self.name = re.sub(r"\W", "_", options.name)
         self.base_dir = Path(options.base_dir).resolve()
@@ -249,6 +279,8 @@ class Generator:
         self.models: dict[str, list[Record]] = {}
         self.dependencies: set[str] = set()  # every file which was read
         self.units: dict[str, TranslationUnit] = {}
+        self.generated = False  # whether all headers have been read successfully once
+        self.is_current = lambda: True
 
     @property
     def index_path(self) -> Path:
@@ -259,13 +291,17 @@ class Generator:
         return sorted({normalize(p) for pattern in patterns for p in glob.glob(pattern, recursive=True)})
 
     def include_path(self, header: str) -> str:
-        """How the header is spelled in an #include: relative to the base dir or else to an include dir."""
+        """How the header is spelled in an #include. Our own headers are relative to the base dir, which is
+        also where their generated files go. Others, such as the engine's seen from a plugin, are relative to
+        the closest include dir, even if the base dir contains them."""
         path = Path(header).resolve()
-        for root in [self.base_dir, *sorted(self.include_dirs, key=lambda d: len(d.parts), reverse=True)]:
+        closest_first = sorted(self.include_dirs, key=lambda d: len(d.parts), reverse=True)
+        for root in [self.base_dir] if header in self.models else closest_first:
             if path.is_relative_to(root):
                 # keeps the case found on disk; normalize() lowercases paths on Windows
                 return path.relative_to(root).as_posix()
-        raise CodegenError(f"{header}: error: not inside the base directory or any include directory")
+        raise CodegenError(f"{header}: error: not inside "
+                           + ("the base directory" if header in self.models else "any include directory"))
 
     def generated_path(self, header: str) -> str:
         return os.path.splitext(self.include_path(header))[0] + ".gen.hpp"
@@ -318,8 +354,11 @@ class Generator:
             with_attributes = [(n, a) for n, a in record.fields if a]
             if with_attributes:
                 lines += ["", f"namespace {attribute_namespace} {{"]
-                lines += [f"    constexpr auto {prefix}_{n}() {{ return std::tuple{{{a}}}; }}"
-                          for n, a in with_attributes]
+                for name, attributes in with_attributes:
+                    tuples = [f"std::make_tuple(::{record.qualified}::{member})" if single
+                              else f"::{record.qualified}::{member}" for member, single in attributes]
+                    value = tuples[0] if len(tuples) == 1 else f"std::tuple_cat({', '.join(tuples)})"
+                    lines.append(f"    constexpr auto {prefix}_{name}() {{ return {value}; }}")
                 lines += ["}"]
 
             type_name = f"::{record.qualified}"
@@ -382,6 +421,8 @@ class Generator:
 
     def emit(self) -> int:
         """Returns the number of files which changed."""
+        if not self.is_current():
+            raise Reconfigured
         outputs = {self.out_dir / self.generated_path(h): self.render_header(h, r) for h, r in self.models.items()}
         outputs[self.index_path] = self.render_index()
         changed = sum(write_if_changed(path, text) for path, text in outputs.items())
@@ -389,7 +430,7 @@ class Generator:
         expected = {normalize(path) for path in outputs}
         for stale in self.out_dir.rglob("*.gen.hpp"):
             if normalize(stale) not in expected:
-                stale.unlink()
+                stale.unlink(missing_ok=True)
                 changed += 1
         return changed
 
@@ -407,6 +448,7 @@ class Generator:
         start = time.perf_counter()
         self.parse_all()
         changed = self.emit()
+        self.generated = True
         print(f"lpg_codegen: {self.name}: {len(self.models)} header(s), {changed} file(s) changed, "
               f"{time.perf_counter() - start:.2f} s", flush=True)
 
@@ -416,7 +458,7 @@ class Generator:
         headers = self.expand(self.header_globs)
         removed = set(self.models) - set(headers)
 
-        if not self.models or changed & (self.dependencies - set(headers) - removed):
+        if not self.generated or changed & (self.dependencies - set(headers) - removed):
             self.generate_all()
             return
 
@@ -450,25 +492,100 @@ class Generator:
             print(f"lpg_codegen: {self.name}: {written} file(s) changed, "
                   f"{(time.perf_counter() - start) * 1000:.0f} ms", flush=True)
 
-    def watch(self):
+class Watcher:
+    """Keeps the outputs of every target of one build directory current. CMake may reconfigure it meanwhile.
+
+    It has to be a process of its own: run from a build target it would keep ninja running, which on Windows
+    makes every configure of that directory fail ("failed recompaction: Permission denied").
+    """
+
+    INTERVAL = 0.5  # seconds between looks at the configuration
+
+    def __init__(self, build_dir: Path):
+        self.manifest = build_dir.resolve() / "CMakeFiles" / "lpg_codegen" / "targets.txt"
+
+    def configuration(self) -> list[tuple[str, int, int]] | None:
+        """Identifies what CMake last wrote; None while it is missing or incomplete."""
+        try:
+            stamp = self.manifest.stat()
+            files = [self.manifest, *map(Path, filter(None, self.manifest.read_text().splitlines()))]
+            return [(str(f), s.st_mtime_ns, s.st_size) for f in files for s in [f.stat()]] if stamp.st_size else None
+        except OSError:
+            return None
+
+    def settled_configuration(self) -> list[tuple[str, int, int]]:
+        previous = self.configuration()
+        waiting = False
+        while True:
+            time.sleep(self.INTERVAL if previous is None else 0.2)
+            current = self.configuration()
+            if current is not None and current == previous:
+                return current
+            if current is None and not waiting:
+                print(f"lpg_codegen: waiting for CMake to configure ({self.manifest})", flush=True)
+                waiting = True
+            previous = current
+
+    @staticmethod
+    def attempt(action):
+        try:
+            action()
+        except Reconfigured:
+            pass  # the watch loop notices and reloads
+        except CodegenError as error:
+            print(error, file=sys.stderr, flush=True)
+        except Exception:  # eg. a directory deleted while being written to; keep watching
+            traceback.print_exc()
+
+    def load(self, configuration) -> list[Generator]:
+        generators = []
+        for args_file, _, _ in configuration[1:]:  # the first entry is the manifest
+            def create(args_file=args_file):
+                generator = Generator(parse_arguments([f"@{args_file}"]))
+                generator.is_current = lambda: self.configuration() == configuration
+                generators.append(generator)
+
+            try:
+                self.attempt(create)
+            except SystemExit:  # argparse, which has already said why
+                pass
+        return generators
+
+    def run(self):
+        while True:
+            configuration = self.settled_configuration()
+            generators = self.load(configuration)
+            for generator in generators:
+                self.attempt(generator.generate_all)
+            self.follow(configuration, generators)
+            print("lpg_codegen: the configuration changed, reloading", flush=True)
+
+    def follow(self, configuration, generators: list[Generator]):
+        """Applies source changes until the configuration is no longer the given one."""
         from watchfiles import watch
 
-        def attempt(action):
-            try:
-                action()
-            except CodegenError as error:
-                print(error, file=sys.stderr, flush=True)
-
-        attempt(self.generate_all)
-        print(f"lpg_codegen: watching {self.base_dir}", flush=True)
-        for changes in watch(self.base_dir, debounce=300, step=50):
-            changed = {normalize(path) for _, path in changes if path.endswith((".hpp", ".h"))}
-            if changed:
-                attempt(lambda: self.update(changed))
+        directories = sorted({g.base_dir for g in generators if g.base_dir.is_dir()})
+        if not directories:
+            while self.configuration() == configuration:
+                time.sleep(self.INTERVAL)
+            return
+        print(f"lpg_codegen: watching {', '.join(map(str, directories))}", flush=True)
+        for changes in watch(*directories, debounce=300, step=50,
+                             rust_timeout=int(self.INTERVAL * 1000), yield_on_timeout=True,
+                             watch_filter=lambda _, path: path.endswith((".hpp", ".h"))):
+            if self.configuration() != configuration:
+                return
+            changed = {normalize(path) for _, path in changes}
+            for generator in generators:
+                if changed:
+                    self.attempt(lambda: generator.update(changed))
+                elif generator.generated and not generator.index_path.exists():
+                    self.attempt(generator.emit)  # somebody deleted the output
 
 
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], fromfile_prefix_chars="@")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], fromfile_prefix_chars="@",
+                                     epilog="Alternatively: --watch BUILD_DIR, to regenerate on every change.")
     parser.convert_arg_line_to_args = lambda line: [line] if line.strip() else []
     parser.add_argument("--name", required=True, help="names the registration function")
     parser.add_argument("--base-dir", required=True)
@@ -481,17 +598,20 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--resource-dir", required=True, help="from 'clang -print-resource-dir'")
     parser.add_argument("--flag", action="append", default=[], help="extra -I or -D for the parser")
     parser.add_argument("--depfile")
-    parser.add_argument("--watch", action="store_true", help="keep running and regenerate on every change")
     return parser.parse_args(argv)
 
 
 def main() -> int:
-    options = parse_arguments(sys.argv[1:])
-    generator = Generator(options)
+    argv = sys.argv[1:]
     try:
-        if options.watch:
-            generator.watch()
+        if argv[:1] == ["--watch"]:
+            if len(argv) != 2:
+                print("usage: lpg_codegen.py --watch BUILD_DIR", file=sys.stderr)
+                return 2
+            Watcher(Path(argv[1])).run()
         else:
+            options = parse_arguments(argv)
+            generator = Generator(options)
             generator.generate_all()
             if options.depfile:
                 generator.write_depfile(Path(options.depfile))

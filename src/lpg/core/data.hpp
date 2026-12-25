@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <tuple>
 #include <type_traits>
@@ -25,6 +26,10 @@ namespace lpg {
         struct DataUnitHelper {
             using DataUnitType = std::variant<Args...>;
             using PtrToDataUnitType = std::variant<Args*...>;
+            /* for constants: a std::string of any length cannot be a static constexpr member */
+            template<typename T>
+            using Viewed = std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+            using ConstantType = std::variant<Viewed<Args>...>;
         };
 
         using DataUnitTypes = DataUnitHelper<
@@ -47,6 +52,7 @@ namespace lpg {
 
     using DataUnit = typename detail::DataUnitTypes::DataUnitType;
     using PtrToDataUnit = typename detail::DataUnitTypes::PtrToDataUnitType;
+    using ConstantDataUnit = typename detail::DataUnitTypes::ConstantType;
 
     [[nodiscard]] LPG_API std::string DataUnitToStr(const DataUnit& dataUnit);
     LPG_API std::string DataUnitToStr(PtrToDataUnit dataUnit);
@@ -61,8 +67,8 @@ namespace lpg {
 
         struct MinValue {double val;};
         struct MaxValue {double val;};
-        struct HelpText {std::string text;};
-        struct DefaultValue {DataUnit value;};
+        struct HelpText {std::string_view text;};
+        struct DefaultValue {ConstantDataUnit value;};
         struct RValFlags {
             bool isCheat = false;
             bool replicate = false;

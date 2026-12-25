@@ -10,7 +10,7 @@ namespace game {
     };
 
     struct LPG_ENTITY Health {
-        LPG_ATTR(lpg::MinValue{0}, lpg::MaxValue{100})
+        LPG_ATTRS() = {lpg::MinValue{0}, lpg::MaxValue{100}};
         int points = 100;
 
         void msg(Damage damage) {

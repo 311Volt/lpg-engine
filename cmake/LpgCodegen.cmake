@@ -4,7 +4,9 @@
 #
 # For each header, <header path relative to BASE_DIR>.gen.hpp is generated, and
 # lpg_generated/<target>.types.hpp includes all of them and defines lpg::generated::register_<target>().
-# <target>_codegen_watch is a target which regenerates on every change until interrupted.
+#
+# To regenerate on every change while editing, run the generator with --watch <build directory>. That is
+# deliberately not a build target: a running ninja would keep the directory from being configured.
 
 include_guard(GLOBAL)
 
@@ -12,7 +14,8 @@ if(POLICY CMP0116) # paths in depfiles
     cmake_policy(SET CMP0116 NEW)
 endif()
 
-set(LPG_CODEGEN_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/../tools/codegen/lpg_codegen.py" CACHE INTERNAL "")
+get_filename_component(lpg_codegen_script "${CMAKE_CURRENT_LIST_DIR}/../tools/codegen/lpg_codegen.py" ABSOLUTE)
+set(LPG_CODEGEN_SCRIPT "${lpg_codegen_script}" CACHE INTERNAL "")
 
 get_filename_component(lpg_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
 find_program(LPG_UV uv DOC "runs the code generator")
@@ -27,6 +30,13 @@ endif()
 execute_process(COMMAND "${LPG_CLANG}" -print-resource-dir
     OUTPUT_VARIABLE lpg_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(LPG_CLANG_RESOURCE_DIR "${lpg_resource_dir}" CACHE INTERNAL "")
+
+# The list of targets for --watch. It is written once all directories have been processed.
+add_library(lpg_codegen_targets INTERFACE)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/CMakeFiles/lpg_codegen/targets.txt"
+    CONTENT "$<JOIN:$<TARGET_PROPERTY:lpg_codegen_targets,LPG_ARGS_FILES>,\n>\n")
+message(STATUS "To regenerate reflection metadata while editing: "
+    "uv run --script ${LPG_CODEGEN_SCRIPT} --watch ${CMAKE_BINARY_DIR}")
 
 function(lpg_generate_reflection target)
     cmake_parse_arguments(PARSE_ARGV 1 ARG "" "BASE_DIR" "HEADERS;NO_REGISTER")
@@ -64,6 +74,7 @@ function(lpg_generate_reflection target)
     string(APPEND content "$<$<BOOL:${includes}>:--flag=-I$<JOIN:${includes},\n--flag=-I>\n>")
     string(APPEND content "$<$<BOOL:${definitions}>:--flag=-D$<JOIN:${definitions},\n--flag=-D>\n>")
     file(GENERATE OUTPUT "${args_file}" CONTENT "${content}")
+    set_property(TARGET lpg_codegen_targets APPEND PROPERTY LPG_ARGS_FILES "${args_file}")
 
     # The outputs must be known now, so there is one per header, not one per type.
     file(GLOB headers CONFIGURE_DEPENDS ${header_globs})
@@ -87,8 +98,4 @@ function(lpg_generate_reflection target)
         COMMENT "Generating reflection metadata for ${target}"
         VERBATIM)
     target_sources(${target} PRIVATE ${outputs})
-
-    add_custom_target(${target}_codegen_watch
-        COMMAND ${command} --watch
-        USES_TERMINAL VERBATIM)
 endfunction()
