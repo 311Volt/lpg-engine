@@ -21,7 +21,7 @@ file(GLOB_RECURSE LPG_ENGINE_SOURCES CONFIGURE_DEPENDS "src/*.cpp" "src/*.hpp")
 add_library(lpg_engine ${LPG_ENGINE_SOURCES})
 target_include_directories(lpg_engine PUBLIC "src")
 
-foreach(dependency ALIA ASSIMP BULLET3 ENTT MPH REFLECT)
+foreach(dependency ALIA ASSIMP BULLET3 MPH REFLECT)
     if(NOT LPG_ENGINE_DEP_${dependency}_ENABLE)
         message(FATAL_ERROR "LPG Engine requires ${dependency}; set LPG_ENGINE_DEP_${dependency}_ENABLE=ON")
     endif()
@@ -31,7 +31,6 @@ target_link_libraries(lpg_engine
         PUBLIC
             alia
             lpg_engine_dep_bullet3
-            EnTT::EnTT
             lpg_engine_dep_mph
             lpg_engine_dep_reflect
         PRIVATE

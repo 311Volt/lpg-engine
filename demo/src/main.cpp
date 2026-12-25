@@ -1,3 +1,5 @@
+// This demo will slowly move from plain alia to lpg-engine as core engine features get implemented.
+
 #include <alia/core/timing.hpp>
 #include <alia/events/event_queue.hpp>
 #include <alia/gfx/bitmap/image_io.hpp>

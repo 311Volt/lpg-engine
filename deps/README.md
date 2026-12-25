@@ -10,7 +10,7 @@ git submodule update --init --recursive
 ## CMake options
 
 Each dependency exposes `LPG_ENGINE_DEP_<NAME>_*` options, where `<NAME>` is one
-of `ALIA`, `ASSIMP`, `BULLET3`, `ENTT`, `MPH`, or `REFLECT`:
+of `ALIA`, `ASSIMP`, `BULLET3`, `MPH`, or `REFLECT`:
 
 - **`LPG_ENGINE_DEP_<NAME>_ENABLE`** — Controls whether the dependency is added
   to the build. The engine requires all of them, so disabling one is a configure
@@ -37,6 +37,5 @@ with their own `ALIA_DEP_<NAME>_*` options; see
 | alia | `ALIA` | `311Volt/alia` | `e9ee30e9` (snapshot) |
 | Assimp | `ASSIMP` | `assimp/assimp` | `v6.0.6` |
 | Bullet | `BULLET3` | `bulletphysics/bullet3` | `3.25` |
-| EnTT | `ENTT` | `skypjack/entt` | `v3.16.0` |
 | mph | `MPH` | `qlibs/mph` | `v5.0.4` |
 | reflect | `REFLECT` | `qlibs/reflect` | `v1.2.4` |

@@ -10,9 +10,6 @@
 [submodule "deps/bullet3"]
 	path = deps/bullet3
 	url = https://github.com/bulletphysics/bullet3
-[submodule "deps/entt"]
-	path = deps/entt
-	url = https://github.com/skypjack/entt
 [submodule "deps/assimp"]
 	path = deps/assimp
 	url = https://github.com/assimp/assimp
