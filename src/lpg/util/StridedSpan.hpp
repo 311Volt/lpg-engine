@@ -8,8 +8,10 @@
 #ifndef LPG_ENGINE_SRC_LPG_UTIL_STRIDED_SPAN_HPP_
 #define LPG_ENGINE_SRC_LPG_UTIL_STRIDED_SPAN_HPP_
 
-#include <iterator>
 #include <cstddef>
+#include <iterator>
+#include <memory>
+#include <type_traits>
 
 namespace lpg {
 
@@ -59,25 +61,36 @@ namespace lpg {
         }
 
         struct iterator {
-            StridedSpan *const sspan_;
-            size_t index_;
+            StridedSpan* sspan_ = nullptr;
+            size_t index_ = 0;
 
             using iterator_category = std::random_access_iterator_tag;
             using difference_type = std::ptrdiff_t;
-            using value_type = std::remove_reference_t<T>;
-            using pointer = value_type*;
-            using reference = value_type&;
+            using value_type = std::remove_cv_t<T>;
+            using pointer = T*;
+            using reference = T&;
 
 
-            auto&& operator*() {
-                return *reinterpret_cast<value_type*>(sspan_->underlying_.nth_element(index_));
+            reference operator*() const {
+                return *reinterpret_cast<pointer>(sspan_->underlying_.nth_element(index_));
             }
+            pointer operator->() const {return std::addressof(**this);}
+            reference operator[](difference_type n) const {return *(*this + n);}
+
             iterator& operator++() {++index_; return *this;}
-            iterator& operator++(int) {++index_; return *this;}
-            iterator& operator+=(int n) {index_ += n; return *this;}
-            iterator& operator-=(int n) {index_ -= n; return *this;}
-            iterator operator+(int n) {return iterator{sspan_, index_ + n};}
-            iterator operator-(int n) {return iterator{sspan_, index_ - n};}
+            iterator operator++(int) {iterator previous = *this; ++index_; return previous;}
+            iterator& operator--() {--index_; return *this;}
+            iterator operator--(int) {iterator previous = *this; --index_; return previous;}
+
+            iterator& operator+=(difference_type n) {index_ += n; return *this;}
+            iterator& operator-=(difference_type n) {index_ -= n; return *this;}
+            iterator operator+(difference_type n) const {iterator result = *this; return result += n;}
+            iterator operator-(difference_type n) const {iterator result = *this; return result -= n;}
+            friend iterator operator+(difference_type n, const iterator& it) {return it + n;}
+            difference_type operator-(const iterator& other) const {
+                return static_cast<difference_type>(index_) - static_cast<difference_type>(other.index_);
+            }
+
             friend auto operator<=>(const iterator &, const iterator &) = default;
         };
 

@@ -5,8 +5,10 @@
 #ifndef LPG_ENGINE_SYSTEMCOUNTER_HPP
 #define LPG_ENGINE_SYSTEMCOUNTER_HPP
 
-#include <optional>
+#include <array>
+#include <bitset>
 #include <reflect>
+#include <utility>
 
 namespace lpg {
 
@@ -42,21 +44,24 @@ namespace lpg {
     static_assert(SysFreqToDivision(SysFreq::Div0029_12Hz41) == 29);
     static_assert(SysFreqToDivision(SysFreq::Div8201_22sec78) == 8201);
 
+    /* One bit per SysFreq, indexed by its underlying value. */
+    using SysFreqSet = std::bitset<std::to_underlying(SysFreq::MAX)>;
+
     class SystemCounters {
     public:
 
-        /* Acknowledges a system tick. If a frequency is returned, systems that are assigned to that
-         * frequency should be called.
+        /* Acknowledges a system tick. Systems that are assigned to any of the frequencies set in the
+         * result should be called.
          *
          * This function should be called 360 times a second for SysFreq enumeration naming to serve
          * its intended function.
          */
-        std::optional<SysFreq> tick() {
-            std::optional<SysFreq> result;
+        SysFreqSet tick() {
+            SysFreqSet result;
             for (int i=0; i<counters.size(); ++i) {
                 counters[i] = (counters[i] + 1) % SysFreqToDivision(static_cast<SysFreq>(i));
                 if (counters[i] == 0) {
-                    result = static_cast<SysFreq>(i);
+                    result.set(i);
                 }
             }
             return result;
