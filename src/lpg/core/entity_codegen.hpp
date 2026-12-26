@@ -17,9 +17,6 @@
 #include "entity.hpp"
 #include "World.hpp"
 
-#include <alia/core/vec.hpp>
-#include <alia/gfx/transform.hpp>
-
 namespace lpg {
 
     namespace detail {
@@ -33,96 +30,78 @@ namespace lpg {
         return (Default); \
     }()
 
-        template<typename TEntity>
-        inline std::vector<ComponentInfo> GetEntityEmbeddedComponentsInfo(int baseOffset = 0) {
-            std::vector<ComponentInfo> result;
+        /* Also enforces that the parts of a transform are where the offsets say they are. */
+        template<typename TObject>
+        TransformOffsets GetTransformOffsets() {
+            TransformOffsets result;
+            refl::for_each_decl<TObject>([&](auto I) {
+                using FieldType = refl::member_type<I, TObject>;
+                constexpr std::string_view name = refl::member_name<I, TObject>();
+                static_assert(std::is_same_v<FieldType, Position> == (name == "position"),
+                    "The data member called `position` must be an lpg::Position, and no other member may be one");
+                static_assert(std::is_same_v<FieldType, Rotation> == (name == "rotation"),
+                    "The data member called `rotation` must be an lpg::Rotation, and no other member may be one");
+                static_assert(std::is_same_v<FieldType, Scale> == (name == "scale"),
+                    "The data member called `scale` must be an lpg::Scale, and no other member may be one");
 
-            refl::for_each_decl<TEntity>([&](auto I) {
-                using FieldType = refl::member_type<I, TEntity>;
+                if constexpr(std::is_same_v<FieldType, Position>) {
+                    result.position = refl::member_offset<I, TObject>();
+                } else if constexpr(std::is_same_v<FieldType, Rotation>) {
+                    result.rotation = refl::member_offset<I, TObject>();
+                } else if constexpr(std::is_same_v<FieldType, Scale>) {
+                    result.scale = refl::member_offset<I, TObject>();
+                }
+            });
+            return result;
+        }
 
-                if constexpr(refl::has_member_attr<IsComponent, I, TEntity>() || requires{typename FieldType::IsEntity;}) {
+        template<typename TObject, int N>
+        inline constexpr bool IsEmbeddedComponent = refl::has_member_attr<IsComponent, N, TObject>()
+            || requires{typename refl::member_type<N, TObject>::IsEntity;};
+
+        /* Appends the components of TObject, each followed by its own. */
+        template<typename TObject>
+        void AddEmbeddedComponents(std::vector<ComponentInfo>& result, int baseOffset = 0, int parent = -1) {
+            refl::for_each_decl<TObject>([&](auto I) {
+                using FieldType = refl::member_type<I, TObject>;
+
+                if constexpr(IsEmbeddedComponent<TObject, I>) {
                     static_assert(Reflected<FieldType>, "Components must be LPG_ENTITY types with their .gen.hpp included");
-                    int fieldOffset = baseOffset + refl::member_offset<I, TEntity>();
+                    const int fieldOffset = baseOffset + refl::member_offset<I, TObject>();
+                    const int index = static_cast<int>(result.size());
                     result.push_back(ComponentInfo {
                         .entityTypeId = GetEntityTypeId<FieldType>(),
-                        .name = std::string(refl::member_name<I, TEntity>()),
-                        .position = I,
+                        .name = std::string(refl::member_name<I, TObject>()),
+                        .memberIndex = I,
                         .offset = fieldOffset,
-                        .size = sizeof(FieldType)
+                        .size = sizeof(FieldType),
+                        .parent = parent,
+                        .transform = GetTransformOffsets<FieldType>()
                     });
-
-                    auto subResult = GetEntityEmbeddedComponentsInfo<FieldType>(fieldOffset);
-                    result.insert(result.end(), subResult.begin(), subResult.end());
+                    AddEmbeddedComponents<FieldType>(result, fieldOffset, index);
                 }
-
             });
-
-            return result;
-
         }
 
+        /* The Observables of TObject and of its components. */
+        template<typename TObject>
+        void AddObservables(std::vector<ObservableInfo>& result, int ownerTypeId = -1, int baseOffset = 0) {
+            refl::for_each_decl<TObject>([&](auto I) {
+                using FieldType = refl::member_type<I, TObject>;
 
-        template<typename TEntity>
-        alia::vec3f EntGetPosition(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, position, alia::vec3f{});
-        }
-
-        template<typename TEntity>
-        alia::vec3f EntGetLocalPosition(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localPosition, alia::vec3f{});
-        }
-
-        template<typename TEntity>
-        alia::vec3f EntGetScale(const TEntity& entity) {
-            static constexpr alia::vec3f defaultScale {1,1,1};
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, scale, defaultScale);
-        }
-
-        template<typename TEntity>
-        alia::vec3f EntGetLocalScale(const TEntity& entity) {
-            static constexpr alia::vec3f defaultScale {1,1,1};
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localScale, defaultScale);
-        }
-
-        template<typename TEntity>
-        alia::vec3f EntGetRotation(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, rotation, alia::vec3f{});
-        }
-
-        template<typename TEntity>
-        alia::vec3f EntGetLocalRotation(const TEntity& entity) {
-            return LPG_DATA_MEMBER_OR_DEFAULT(entity, localRotation, alia::vec3f{});
-        }
-
-        /* Appends rotations about x, then y, then z. Angles are in radians. */
-        inline void RotateByEuler(alia::transform& transform, alia::vec3f angles) {
-            transform.then_rotate_x(angles.x).then_rotate_y(angles.y).then_rotate_z(angles.z);
-        }
-
-        template<typename TEntity>
-        void EntApplyTransform(const TEntity& entity, alia::transform& transform) {
-            if constexpr(requires { entity.rotation; }) {
-                RotateByEuler(transform, EntGetRotation(entity));
-            }
-            if constexpr(requires { entity.scale; }) {
-                transform.then_scale(EntGetScale(entity));
-            }
-            if constexpr(requires { entity.position; }) {
-                transform.then_translate(EntGetPosition(entity));
-            }
-        }
-
-        template<typename TEntity>
-        void EntApplyLocalTransform(const TEntity& entity, alia::transform& transform) {
-            if constexpr(requires { entity.localRotation; }) {
-                RotateByEuler(transform, EntGetLocalRotation(entity));
-            }
-            if constexpr(requires { entity.localScale; }) {
-                transform.then_scale(EntGetLocalScale(entity));
-            }
-            if constexpr(requires { entity.localPosition; }) {
-                transform.then_translate(EntGetLocalPosition(entity));
-            }
+                if constexpr(std::derived_from<FieldType, ObservableBase>) {
+                    result.push_back(ObservableInfo {
+                        .ownerTypeId = ownerTypeId,
+                        .ownerOffset = baseOffset,
+                        .offset = baseOffset + refl::member_offset<I, TObject>(),
+                        .isTransformPart = std::is_same_v<FieldType, Position>
+                            || std::is_same_v<FieldType, Rotation> || std::is_same_v<FieldType, Scale>,
+                        .get = [](void* member) -> ObservableBase* { return static_cast<FieldType*>(member); }
+                    });
+                } else if constexpr(IsEmbeddedComponent<TObject, I>) {
+                    AddObservables<FieldType>(result, GetEntityTypeId<FieldType>(), baseOffset + refl::member_offset<I, TObject>());
+                }
+            });
         }
 
 
@@ -195,9 +174,12 @@ namespace lpg {
         result.entitySize = sizeof(TEntity);
         result.entityAlign = alignof(TEntity);
 
-        result.embeddedComponents = detail::GetEntityEmbeddedComponentsInfo<TEntity>();
+        detail::AddEmbeddedComponents<TEntity>(result.embeddedComponents);
 
         //TODO managed components
+
+        detail::AddObservables<TEntity>(result.observables);
+        result.transform = detail::GetTransformOffsets<TEntity>();
 
         result.destroy = [](void* entity) {
             TEntity* entityPtr = static_cast<TEntity*>(entity);
@@ -221,42 +203,10 @@ namespace lpg {
             std::construct_at(static_cast<TEntity*>(entity1), std::move(*static_cast<TEntity*>(entity2)));
         };
 
-        result.getPosition = [](void* entity) -> alia::vec3f {
-            return detail::EntGetPosition(*static_cast<const TEntity*>(entity));
-        };
-        result.getLocalPosition = [](void* entity) -> alia::vec3f {
-            return detail::EntGetLocalPosition(*static_cast<const TEntity*>(entity));
-        };
-
-        result.getScale = [](void* entity) -> alia::vec3f {
-            return detail::EntGetScale(*static_cast<const TEntity*>(entity));
-        };
-        result.getLocalScale = [](void* entity) -> alia::vec3f {
-            return detail::EntGetLocalScale(*static_cast<const TEntity*>(entity));
-        };
-
-        result.getRotation = [](void* entity) -> alia::vec3f {
-            return detail::EntGetRotation(*static_cast<const TEntity*>(entity));
-        };
-        result.getLocalRotation = [](void* entity) -> alia::vec3f {
-            return detail::EntGetLocalRotation(*static_cast<const TEntity*>(entity));
-        };
-
         result.getId = [](void* entity) -> int32_t {
             TEntity* entityPtr = static_cast<TEntity*>(entity);
             return LPG_DATA_MEMBER_OR_DEFAULT(*entityPtr, id, -1);
         };
-
-        result.accumulateTransform = [](void* entity, alia::transform& transform) {
-            TEntity* entityPtr = static_cast<TEntity*>(entity);
-            detail::EntApplyTransform(*entityPtr, transform);
-        };
-
-        result.accumulateLocalTransform = [](void* entity, alia::transform& transform) {
-            TEntity* entityPtr = static_cast<TEntity*>(entity);
-            detail::EntApplyLocalTransform(*entityPtr, transform);
-        };
-
 
         detail::AddMessageHandlers<TEntity>(result, typename TypeMeta<TEntity>::Handles{});
 

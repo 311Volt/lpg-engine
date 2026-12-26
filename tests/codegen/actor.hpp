@@ -10,7 +10,7 @@
 namespace game {
 
     struct LPG_ENTITY Soldier: lpg::BaseEntity {
-        alia::vec3f position;
+        lpg::Position position;
 
         LPG_ATTR() = lpg::IsComponent{};
         Health health;

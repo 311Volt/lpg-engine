@@ -13,6 +13,7 @@
 #include "api.hpp"
 #include "entity.hpp"
 #include "NameTable.hpp"
+#include "Observable.hpp"
 
 namespace lpg {
 
@@ -77,6 +78,16 @@ namespace lpg {
 
     struct LPG_MESSAGE FixedUpdateMessage {
         double deltaTime;
+    };
+
+    /* Sent to the object which has an Observable data member that changed. */
+    struct LPG_MESSAGE ValueChangedMessage {
+        const void* observable; // the address of the member
+
+        template<typename T>
+        [[nodiscard]] bool isFor(const T& member) const {
+            return observable == static_cast<const detail::ObservableBase*>(&member);
+        }
     };
 
     struct LPG_MESSAGE TestMessage {

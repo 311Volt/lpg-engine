@@ -16,6 +16,7 @@ namespace lpg {
         registerMessageType<PreKillMessage>();
         registerMessageType<UpdateMessage>();
         registerMessageType<FixedUpdateMessage>();
+        registerMessageType<ValueChangedMessage>();
         registerMessageType<TestMessage>();
     }
 

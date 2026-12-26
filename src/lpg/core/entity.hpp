@@ -15,11 +15,11 @@
 #include <unordered_map>
 #include <vector>
 #include <alia/core/vec.hpp> //TODO get rid of this dependency eventually
-#include <alia/gfx/transform.hpp>
 
 #include "api.hpp"
 #include "data.hpp"
 #include "NameTable.hpp"
+#include "Transform.hpp"
 
 #include "../util/StridedSpan.hpp"
 #include "../util/ArrayMap.hpp"
@@ -40,15 +40,26 @@ namespace lpg {
     struct ComponentInfo {
         int entityTypeId;
         std::string name;
-        int position;
+        int memberIndex;
         int offset;
         int size;
+        int parent; // index of the containing component in the same list, -1 for the entity itself
+        detail::TransformOffsets transform; // relative to the component
     };
 
     struct PropertyInfo {
         std::string name;
         int position;
         int offset;
+    };
+
+    /* An Observable data member of an entity, or of one of its embedded components. */
+    struct ObservableInfo {
+        int ownerTypeId; // of the component which has the member, -1 if the entity itself does
+        int ownerOffset;
+        int offset; // of the member, from the start of the entity like ownerOffset
+        bool isTransformPart;
+        detail::ObservableBase* (*get)(void* member);
     };
 
     struct EntityInterface {
@@ -60,21 +71,14 @@ namespace lpg {
         std::vector<ComponentInfo> embeddedComponents;
         std::vector<ComponentInfo> managedComponents;
         std::vector<PropertyInfo> properties;
+        std::vector<ObservableInfo> observables;
+        detail::TransformOffsets transform;
 
         void (*destroy)(void*);
         /* swap and copy are null if the type does not support them; move constructs into raw memory */
         void (*swap)(void*, void*);
         void (*move)(void*, void*);
         void (*copy)(void*, void*);
-
-        alia::vec3f (*getPosition)(void*);
-        alia::vec3f (*getRotation)(void*);
-        alia::vec3f (*getScale)(void*);
-        alia::vec3f (*getLocalPosition)(void*);
-        alia::vec3f (*getLocalRotation)(void*);
-        alia::vec3f (*getLocalScale)(void*);
-        void (*accumulateTransform)(void*, alia::transform&);
-        void (*accumulateLocalTransform)(void*, alia::transform&);
 
         std::vector<int32_t> (*getChildrenIds)(void*);
         int32_t (*getParentId)(void*);
@@ -173,15 +177,6 @@ namespace lpg {
     struct Managed {
         using IsManagedComponent = void;
         using EntityType = TEntity;
-    };
-
-
-    struct BaseGameObject {
-        EntityID id;
-        EntityID parentId;
-
-        alia::vec3f position{}, rotation{}, scale{1,1,1};
-        alia::vec3f localPosition{}, localRotation{}, localScale{1,1,1};
     };
 
 

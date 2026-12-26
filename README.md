@@ -69,6 +69,33 @@ Limits: annotated types must be named and declared in a header which compiles on
 templates, bit-fields, reference members, anonymous unions, and base classes with data members or handlers are
 rejected.
 
+## Transforms and observable values
+
+A transform is made of up to three data members, `lpg::Position position`, `lpg::Rotation rotation` and
+`lpg::Scale scale`. An entity has only those it needs, and pays nothing for the others. They are relative to the
+parent, so an embedded component moves with the entity which contains it.
+
+```cpp
+struct LPG_ENTITY Drone: lpg::BaseEntity {
+    lpg::Position position;
+    lpg::Rotation rotation;
+    lpg::Observable<int> health {100};
+
+    void msg(const lpg::ValueChangedMessage& change) {
+        if (change.isFor(health) && health.get() <= 0) { /* ... */ }
+    }
+};
+
+drone.position += {1, 0, 0};
+world.lookAt(drone, target);
+alia::transform toWorld = world.transformOf(drone);
+auto nearby = world.query<Drone>(lpg::withinRadius(point, 25.0f));
+```
+
+These members are observable values: `lpg::Observable<T>` is a data member which tells the `World` when its value
+changes, and the entity or component which has it receives a `ValueChangedMessage`. Queries by radius use world
+positions, kept in a spatial index.
+
 ## Goals
 
 This engine is meant to power an unannounced game that I'm developing. As such, it will be designed specifically to provide a sense of "uniqueness" that would not be likely to emerge from a game made using a mainstream engine. This is to be achieved by:

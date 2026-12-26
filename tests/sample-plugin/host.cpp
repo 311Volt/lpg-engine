@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
         world.broadcastMessage(UpdateMessage{0.5});
         CHECK(turret.aliveFor == 0.5);
         world.broadcastMessage(DupaMessage{2});
-        CHECK(turret.position.y == 2);
+        CHECK(turret.position->y == 2);
         world.sendMessage(turret, sample::Fire{3});
         CHECK(turret.magazine.rounds == 27);
         world.broadcastMessageToType<sample::Magazine>(sample::Fire{1});

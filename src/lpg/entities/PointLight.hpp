@@ -13,7 +13,7 @@
 
 namespace lpg {
     struct LPG_ENTITY PointLightEntity: BaseEntity {
-        alia::vec3f position;
+        Position position;
         alia::vec3f color;
         double intensity;
     };

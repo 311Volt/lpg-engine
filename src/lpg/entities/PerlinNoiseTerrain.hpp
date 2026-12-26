@@ -14,7 +14,8 @@ namespace lpg {
 
     struct LPG_ENTITY PerlinNoiseTerrain {
 
-        alia::vec3f position{}, scale{};
+        Position position{};
+        Scale scale;
         uint32_t seed {};
 
         int numOctaves = 8;

@@ -23,7 +23,7 @@ namespace sample {
     };
 
     struct LPG_ENTITY Turret: lpg::BaseEntity {
-        alia::vec3f position;
+        lpg::Position position;
 
         LPG_ATTR() = lpg::IsComponent{};
         Magazine magazine;
@@ -39,7 +39,7 @@ namespace sample {
         }
 
         void msg(lpg::DupaMessage message) {  // a message declared by one of the engine's entities
-            position.y += message.amount;
+            position += {0, message.amount, 0};
         }
 
         void msg(lpg::World&, Fire fire) {

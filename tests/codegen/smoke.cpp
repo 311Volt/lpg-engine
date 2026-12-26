@@ -61,7 +61,7 @@ int main() {
         CHECK(soldiers[0]->health.points == 90);
 
         world.broadcastMessageToType<Character>(DupaMessage{2});
-        CHECK(world.query<Character>().at(0)->position.y == 2);
+        CHECK(world.query<Character>().at(0)->position->y == 2);
     }
 
     Registry registry;

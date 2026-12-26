@@ -14,12 +14,12 @@ namespace lpg {
     };
 
     struct LPG_ENTITY Character: BaseEntity {
-        alia::vec3f position;
-        alia::vec3f scale;
+        Position position;
+        Scale scale;
         alia::vec3f eyesOffset;
 
         void msg(DupaMessage msg) {
-            position.y += msg.amount;
+            position += {0, msg.amount, 0};
         }
     };
 

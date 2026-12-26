@@ -5,8 +5,10 @@
 #ifndef LPG_ENGINE_WORLD_HPP
 #define LPG_ENGINE_WORLD_HPP
 
+#include <concepts>
 #include <stdint.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "SysCounter.hpp"
 #include "entity.hpp"
 #include "message.hpp"
+#include "Transform.hpp"
 
 namespace lpg {
 
@@ -31,11 +34,15 @@ namespace lpg {
      * Entity and message types are registered process-wide (see Plugin.hpp); a World only holds instances.
      * Despawning while messages are being dispatched takes effect once the outermost dispatch returns.
      * Entities spawned during a broadcast do not receive it.
+     *
+     * Queries by radius use a grid of world positions per type, which is built at the first such query of that
+     * type. Changes of transforms are only recorded, and applied to the grids by the next query by radius.
      */
     class LPG_API World {
     public:
 
-        World();
+        /* The spatial cell size is best close to the radius of typical queries. */
+        explicit World(float spatialCellSize = 16.0f);
         ~World();
 
         World(const World&) = delete;
@@ -74,8 +81,9 @@ namespace lpg {
 
         /* TODO [optimization]:
          * replace result type with EntityQueryResult */
-        template<typename TEntity>
-        std::vector<TEntity*> query(auto&&... predicates) {
+        template<typename TEntity, typename... TPredicates>
+            requires (not std::same_as<std::remove_cvref_t<TPredicates>, WithinRadius> && ...)
+        std::vector<TEntity*> query(TPredicates&&... predicates) {
             int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
             std::vector<TEntity*> result;
             forEachEntityImpl(entTypeId, &result, [](void* userdata, void* vpEntBeg, void* vpEntEnd) {
@@ -85,6 +93,22 @@ namespace lpg {
                 for (TEntity* ent = entBeg; ent != entEnd; ++ent) {
                     vResult->push_back(ent);
                 }
+            });
+            if constexpr(sizeof...(predicates) > 0) {
+                std::erase_if(result, [&](TEntity* ent) { return not (predicates(*ent) && ...); });
+            }
+            return result;
+        }
+
+        /* As above, limited to the entities whose world position is inside the area, in no particular order.
+         * Only the cells of the grid near the area are searched. */
+        template<typename TEntity>
+        std::vector<TEntity*> query(const WithinRadius& area, auto&&... predicates) {
+            static_assert(detail::Positioned<TEntity>, "Queries by radius need a member `lpg::Position position`");
+            int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
+            std::vector<TEntity*> result;
+            forEachEntityWithinImpl(entTypeId, area, &result, [](void* userdata, void* entity) {
+                static_cast<std::vector<TEntity*>*>(userdata)->push_back(static_cast<TEntity*>(entity));
             });
             if constexpr(sizeof...(predicates) > 0) {
                 std::erase_if(result, [&](TEntity* ent) { return not (predicates(*ent) && ...); });
@@ -115,6 +139,24 @@ namespace lpg {
             broadcastMessageImpl(-1, msgTypeID, &msg);
         }
 
+        /* From the local space of an entity or component which lives in this World to world space: its own
+         * transform, then those of everything containing it. */
+        template<typename TEntity>
+        [[nodiscard]] alia::transform transformOf(const TEntity& entity) const {
+            return transformOfImpl(detail::GetEntityTypeId<TEntity>(), &entity);
+        }
+
+        /* Sets the rotation so that the local x axis points at the target, given in world space, with the z axis
+         * of the parent as close to up as possible. Does nothing if the target is at the entity's origin.
+         * The parent's transform must be invertible, that is, have no zero scale. */
+        template<typename TEntity>
+        void lookAt(TEntity& entity, alia::vec3f target) {
+            static_assert(detail::Oriented<TEntity>, "lookAt needs a member `lpg::Rotation rotation`");
+            if (auto rotation = lookRotationImpl(detail::GetEntityTypeId<TEntity>(), &entity, target)) {
+                entity.rotation = *rotation;
+            }
+        }
+
         template<typename TEntity>
         auto&& at(this auto&& self, Ref<TEntity> entity) {
 
@@ -125,6 +167,16 @@ namespace lpg {
         friend class EntityRegistry;
 
         void forEachEntityImpl(int entityTypeId, void* userdata, void (*onEntity)(void* userdata, void* entBegin, void* entEnd));
+
+        void forEachEntityWithinImpl(int entityTypeId, const WithinRadius& area, void* userdata, void (*onEntity)(void* userdata, void* entity));
+
+        [[nodiscard]] alia::transform transformOfImpl(int entityTypeId, const void* entity) const;
+        [[nodiscard]] std::optional<alia::quatf> lookRotationImpl(int entityTypeId, const void* entity, alia::vec3f target) const;
+
+        /* Connect and disconnect the Observables of an entity and its components. */
+        void attachEntity(EntityDescriptor descriptor);
+        void detachEntity(EntityDescriptor descriptor);
+        static void onObservableChanged(const detail::ObservationSite& site, detail::ObservableBase& observable);
 
         bool sendMessageImpl(int entTypeId, void* entity, int msgTypeId, const void* msg);
         bool broadcastMessageImpl(int entTypeId, int msgTypeId, const void* msg);
