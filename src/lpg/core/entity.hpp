@@ -147,6 +147,8 @@ namespace lpg {
     };
 
 
+    /* Refers to an entity or embedded component of a World, see World::at. It resolves until that is destroyed;
+     * a default-constructed one never does. */
     struct AnyRef {
         using IsEntityReference = void;
         EntityID id = 0;
@@ -160,6 +162,10 @@ namespace lpg {
 
         EntityID id = 0;
         EntityVersionNumber version = 0;
+
+        operator AnyRef() const {
+            return {.id = id, .version = version};
+        }
     };
 
     struct AnyChild {

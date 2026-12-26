@@ -54,14 +54,15 @@ int main() {
 
         const auto soldiers = world.query<game::Soldier>();
         CHECK(soldiers.size() == 1);
-        CHECK(soldiers[0]->spawnCount == 1);
+        game::Soldier& soldier = *world.at(soldiers[0]);
+        CHECK(soldier.spawnCount == 1);
         CHECK(world.query<game::Health>().size() == 1);
 
-        world.sendMessage(*soldiers[0], game::Damage{10});
-        CHECK(soldiers[0]->health.points == 90);
+        world.sendMessage(soldier, game::Damage{10});
+        CHECK(soldier.health.points == 90);
 
         world.broadcastMessageToType<Character>(DupaMessage{2});
-        CHECK(world.query<Character>().at(0)->position->y == 2);
+        CHECK(world.at(world.query<Character>().at(0))->position->y == 2);
     }
 
     Registry registry;

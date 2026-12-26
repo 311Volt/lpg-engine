@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
         world.spawnEntity<sample::Turret>();
         const auto turrets = world.query<sample::Turret>();
         CHECK(turrets.size() == 1);
-        sample::Turret& turret = *turrets[0];
+        sample::Turret& turret = *world.at(turrets[0]);
         CHECK(world.query<sample::Magazine>().size() == 1);
         CHECK(world.query<PerlinNoiseTerrain>().size() == 1);
 

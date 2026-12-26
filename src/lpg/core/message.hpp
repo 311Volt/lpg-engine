@@ -65,11 +65,11 @@ namespace lpg {
 
 
     struct LPG_MESSAGE PostSpawnMessage {
-        EntityDescriptor descriptor;
+        AnyRef ref;
     };
 
     struct LPG_MESSAGE PreKillMessage {
-        EntityDescriptor descriptor;
+        AnyRef ref;
     };
 
     struct LPG_MESSAGE UpdateMessage {

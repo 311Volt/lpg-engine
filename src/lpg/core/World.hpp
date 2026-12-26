@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 #include "api.hpp"
 #include "SysCounter.hpp"
@@ -35,6 +36,10 @@ namespace lpg {
      * Despawning while messages are being dispatched takes effect once the outermost dispatch returns.
      * Entities spawned during a broadcast do not receive it.
      *
+     * Every entity and embedded component has a descriptor: the ID of its page times the page size, plus its
+     * offset in the page. Each component embedded in a page of entities has a pseudo-page for this.
+     * A Ref goes through an ID, which stays the same if the object is moved to another descriptor.
+     *
      * Queries by radius use a grid of world positions per type, which is built at the first such query of that
      * type. Changes of transforms are only recorded, and applied to the grids by the next query by radius.
      */
@@ -56,7 +61,7 @@ namespace lpg {
         }
 
         template<typename TEntity>
-        EntityDescriptor spawnEntity(auto&&... args) {
+        Ref<TEntity> spawnEntity(auto&&... args) {
             int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
             auto result = reserveEntity(entTypeId);
             TEntity* ent = static_cast<TEntity*>(result.entity);
@@ -72,48 +77,59 @@ namespace lpg {
             //TODO recursively spawn managed components
             //(later)
 
-            postSpawnImpl(ent, entTypeId, result.descriptor);
+            const AnyRef ref = postSpawnImpl(ent, entTypeId, result.descriptor);
 
-            return result.descriptor;
+            return {.id = ref.id, .version = ref.version};
         }
 
-        bool despawnEntity(EntityDescriptor entityDescriptor);
+        /* False if the ref does not resolve, is to an embedded component, or the entity is already due to be
+         * despawned. Until it is destroyed, its refs still resolve. */
+        bool despawnEntity(AnyRef ref);
 
-        /* TODO [optimization]:
-         * replace result type with EntityQueryResult */
+        /* For an entity or component which lives in this World. */
+        template<typename TEntity>
+        [[nodiscard]] Ref<TEntity> refTo(const TEntity& entity) {
+            const AnyRef ref = refToImpl(detail::GetEntityTypeId<TEntity>(), &entity);
+            return {.id = ref.id, .version = ref.version};
+        }
+
+        /* Null if what the ref refers to has been destroyed. */
+        template<typename TEntity>
+        [[nodiscard]] auto at(this auto&& self, Ref<TEntity> ref) {
+            using Result = std::conditional_t<
+                std::is_const_v<std::remove_reference_t<decltype(self)>>, const TEntity*, TEntity*>;
+            return static_cast<Result>(self.resolveImpl(detail::GetEntityTypeId<TEntity>(), ref));
+        }
+
+        /* Refs to the entities and embedded components of this type which all predicates, taking TEntity&,
+         * accept. */
         template<typename TEntity, typename... TPredicates>
             requires (not std::same_as<std::remove_cvref_t<TPredicates>, WithinRadius> && ...)
-        std::vector<TEntity*> query(TPredicates&&... predicates) {
+        std::vector<Ref<TEntity>> query(TPredicates&&... predicates) {
             int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
-            std::vector<TEntity*> result;
-            forEachEntityImpl(entTypeId, &result, [](void* userdata, void* vpEntBeg, void* vpEntEnd) {
-                auto* vResult = static_cast<std::vector<TEntity*>*>(userdata);
+            std::vector<TEntity*> found;
+            forEachEntityImpl(entTypeId, &found, [](void* userdata, void* vpEntBeg, void* vpEntEnd) {
+                auto* vFound = static_cast<std::vector<TEntity*>*>(userdata);
                 auto* entBeg = static_cast<TEntity*>(vpEntBeg);
                 auto* entEnd = static_cast<TEntity*>(vpEntEnd);
                 for (TEntity* ent = entBeg; ent != entEnd; ++ent) {
-                    vResult->push_back(ent);
+                    vFound->push_back(ent);
                 }
             });
-            if constexpr(sizeof...(predicates) > 0) {
-                std::erase_if(result, [&](TEntity* ent) { return not (predicates(*ent) && ...); });
-            }
-            return result;
+            return refsToMatching(found, predicates...);
         }
 
         /* As above, limited to the entities whose world position is inside the area, in no particular order.
          * Only the cells of the grid near the area are searched. */
         template<typename TEntity>
-        std::vector<TEntity*> query(const WithinRadius& area, auto&&... predicates) {
+        std::vector<Ref<TEntity>> query(const WithinRadius& area, auto&&... predicates) {
             static_assert(detail::Positioned<TEntity>, "Queries by radius need a member `lpg::Position position`");
             int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
-            std::vector<TEntity*> result;
-            forEachEntityWithinImpl(entTypeId, area, &result, [](void* userdata, void* entity) {
+            std::vector<TEntity*> found;
+            forEachEntityWithinImpl(entTypeId, area, &found, [](void* userdata, void* entity) {
                 static_cast<std::vector<TEntity*>*>(userdata)->push_back(static_cast<TEntity*>(entity));
             });
-            if constexpr(sizeof...(predicates) > 0) {
-                std::erase_if(result, [&](TEntity* ent) { return not (predicates(*ent) && ...); });
-            }
-            return result;
+            return refsToMatching(found, predicates...);
         }
 
         template<typename TEntity, typename TMessage>
@@ -157,14 +173,21 @@ namespace lpg {
             }
         }
 
-        template<typename TEntity>
-        auto&& at(this auto&& self, Ref<TEntity> entity) {
-
-        }
-
-
     private:
         friend class EntityRegistry;
+
+        template<typename TEntity>
+        std::vector<Ref<TEntity>> refsToMatching(std::vector<TEntity*>& found, auto&&... predicates) {
+            if constexpr(sizeof...(predicates) > 0) {
+                std::erase_if(found, [&](TEntity* ent) { return not (predicates(*ent) && ...); });
+            }
+            std::vector<Ref<TEntity>> result;
+            result.reserve(found.size());
+            for (const TEntity* ent: found) {
+                result.push_back(refTo(*ent));
+            }
+            return result;
+        }
 
         void forEachEntityImpl(int entityTypeId, void* userdata, void (*onEntity)(void* userdata, void* entBegin, void* entEnd));
 
@@ -180,14 +203,17 @@ namespace lpg {
 
         bool sendMessageImpl(int entTypeId, void* entity, int msgTypeId, const void* msg);
         bool broadcastMessageImpl(int entTypeId, int msgTypeId, const void* msg);
-        void postSpawnImpl(void* entity, int32_t entityTypeId, EntityDescriptor descriptor);
+        AnyRef postSpawnImpl(void* entity, int32_t entityTypeId, EntityDescriptor descriptor);
+
+        [[nodiscard]] AnyRef refToImpl(int entityTypeId, const void* entity);
+        /* Null if the ref does not resolve to an object of this type. */
+        [[nodiscard]] void* resolveImpl(int entityTypeId, AnyRef ref) const;
 
         [[nodiscard]] bool isDispatching() const;
         void flushDespawns();
         void purgeEntityType(int32_t entityTypeId);
         void releaseEntity(EntityDescriptor descriptor);
 
-        EntityVersionNumber getCurVersionNumOf(EntityID entId);
         void relocateEntity(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor);
         void swapEntities(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor);
         int32_t createNewPage(int entityTypeId);
