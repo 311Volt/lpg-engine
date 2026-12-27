@@ -47,6 +47,20 @@ namespace lpg {
         detail::TransformOffsets transform; // relative to the component
     };
 
+    namespace detail {
+        class ManagedBase;
+    }
+
+    /* A Managed data member of an entity, or of one of its embedded components. */
+    struct ManagedInfo {
+        int entityTypeId;
+        std::string name;
+        int memberIndex;
+        int offset; // of the member, from the start of the entity
+        int parent; // index of the embedded component which has the member, -1 for the entity itself
+        detail::ManagedBase* (*get)(void* member);
+    };
+
     struct PropertyInfo {
         std::string name;
         int position;
@@ -69,11 +83,13 @@ namespace lpg {
         int32_t entityAlign;
 
         std::vector<ComponentInfo> embeddedComponents;
-        std::vector<ComponentInfo> managedComponents;
+        std::vector<ManagedInfo> managedComponents;
         std::vector<PropertyInfo> properties;
         std::vector<ObservableInfo> observables;
         detail::TransformOffsets transform;
 
+        /* value-initializes into raw memory; null if the type cannot be default-constructed */
+        void (*construct)(void*);
         void (*destroy)(void*);
         /* swap and copy are null if the type does not support them; move constructs into raw memory */
         void (*swap)(void*, void*);
@@ -96,6 +112,10 @@ namespace lpg {
         ArrayMap<int64_t, void(*)(World& world, const void* msg, TypeErasedStridedSpan ent)> sendMessageToMany;
         ArrayMap<int64_t, void(*)(World& world, const void* msg, void* ent, size_t)> sendMessageToManyContiguous;
 
+        /* Send to every object of an entity and its components, embedded or managed, which handles the message,
+         * each after its own components. Null if none does. */
+        void (*sendPostSpawn)(World& world, void* ent);
+        void (*sendPreKill)(World& world, void* ent);
     };
 
     /* Process-wide. Entity types are identified by their unqualified name. */
@@ -179,10 +199,48 @@ namespace lpg {
         EntityID id = 0;
     };
 
+    namespace detail {
+        /* What the World sets in a Managed. It belongs to the member's address, so copying and moving leave it
+         * alone. */
+        class ManagedBase {
+        protected:
+            ManagedBase() = default;
+            ManagedBase(const ManagedBase&) {}
+            ManagedBase& operator=(const ManagedBase&) { return *this; }
+            ~ManagedBase() = default;
+
+            void* object_ = nullptr;
+            AnyRef ref_ {};
+
+        private:
+            friend class ::lpg::World;
+        };
+    }
+
+    /*
+     * A component which is stored with the other objects of its type, not inside what contains it. It differs
+     * from an embedded component only in that layout: the World creates and destroys it along with its owner.
+     *
+     * It is null outside a World. Copying, moving or assigning the owner does not affect the component.
+     */
     template<Entity TEntity>
-    struct Managed {
-        using IsManagedComponent = void;
+    class Managed: public detail::ManagedBase {
+    public:
         using EntityType = TEntity;
+
+        Managed() = default;
+
+        [[nodiscard]] TEntity* get() { return static_cast<TEntity*>(object_); }
+        [[nodiscard]] const TEntity* get() const { return static_cast<const TEntity*>(object_); }
+
+        TEntity* operator->() { return get(); }
+        const TEntity* operator->() const { return get(); }
+        TEntity& operator*() { return *get(); }
+        const TEntity& operator*() const { return *get(); }
+
+        explicit operator bool() const { return object_ != nullptr; }
+
+        [[nodiscard]] Ref<TEntity> ref() const { return {.id = ref_.id, .version = ref_.version}; }
     };
 
 

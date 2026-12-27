@@ -184,6 +184,9 @@ class Extractor:
         element = cursor.type.get_canonical()
         while element.kind == TypeKind.CONSTANTARRAY:
             element = element.element_type.get_canonical()
+        # a managed component has to be registered first too
+        if element.get_num_template_arguments() == 1 and qualified_name(element.get_declaration()) == "lpg::Managed":
+            element = element.get_template_argument_type(0).get_canonical()
         definition = element.get_declaration().get_definition()
         if definition is not None and any(a in KINDS for a in annotations(definition)):
             self.add_dependency(record, definition)

@@ -55,21 +55,40 @@ namespace lpg {
             return result;
         }
 
-        template<typename TObject, int N>
-        inline constexpr bool IsEmbeddedComponent = refl::has_member_attr<IsComponent, N, TObject>()
-            || requires{typename refl::member_type<N, TObject>::IsEntity;};
+        template<typename T>
+        inline constexpr bool IsManagedComponent = std::derived_from<T, ManagedBase>;
 
-        /* Appends the components of TObject, each followed by its own. */
+        template<typename TObject, int N>
+        inline constexpr bool IsEmbeddedComponent = not IsManagedComponent<refl::member_type<N, TObject>>
+            && (refl::has_member_attr<IsComponent, N, TObject>()
+                || requires{typename refl::member_type<N, TObject>::IsEntity;});
+
+        /* Appends the embedded components of TObject, each followed by its own, and the Managed members of all
+         * of them. */
         template<typename TObject>
-        void AddEmbeddedComponents(std::vector<ComponentInfo>& result, int baseOffset = 0, int parent = -1) {
+        void AddComponents(EntityInterface& result, int baseOffset = 0, int parent = -1) {
             refl::for_each_decl<TObject>([&](auto I) {
                 using FieldType = refl::member_type<I, TObject>;
 
-                if constexpr(IsEmbeddedComponent<TObject, I>) {
+                if constexpr(IsManagedComponent<FieldType>) {
+                    using ComponentType = typename FieldType::EntityType;
+                    static_assert(Reflected<ComponentType>,
+                        "Components must be LPG_ENTITY types with their .gen.hpp included");
+                    static_assert(std::is_default_constructible_v<ComponentType>,
+                        "Managed components must be default-constructible");
+                    result.managedComponents.push_back(ManagedInfo {
+                        .entityTypeId = GetEntityTypeId<ComponentType>(),
+                        .name = std::string(refl::member_name<I, TObject>()),
+                        .memberIndex = I,
+                        .offset = baseOffset + refl::member_offset<I, TObject>(),
+                        .parent = parent,
+                        .get = [](void* member) -> ManagedBase* { return static_cast<FieldType*>(member); }
+                    });
+                } else if constexpr(IsEmbeddedComponent<TObject, I>) {
                     static_assert(Reflected<FieldType>, "Components must be LPG_ENTITY types with their .gen.hpp included");
                     const int fieldOffset = baseOffset + refl::member_offset<I, TObject>();
-                    const int index = static_cast<int>(result.size());
-                    result.push_back(ComponentInfo {
+                    const int index = static_cast<int>(result.embeddedComponents.size());
+                    result.embeddedComponents.push_back(ComponentInfo {
                         .entityTypeId = GetEntityTypeId<FieldType>(),
                         .name = std::string(refl::member_name<I, TObject>()),
                         .memberIndex = I,
@@ -78,7 +97,7 @@ namespace lpg {
                         .parent = parent,
                         .transform = GetTransformOffsets<FieldType>()
                     });
-                    AddEmbeddedComponents<FieldType>(result, fieldOffset, index);
+                    AddComponents<FieldType>(result, fieldOffset, index);
                 }
             });
         }
@@ -145,6 +164,52 @@ namespace lpg {
             (AddMessageHandler<TEntity, TMessages>(result), ...);
         }
 
+        template<typename TMessage, typename TList>
+        inline constexpr bool ListContains = false;
+
+        template<typename TMessage, typename... Ts>
+        inline constexpr bool ListContains<TMessage, TypeList<Ts...>> = (std::is_same_v<TMessage, Ts> || ...);
+
+        /* Whether TObject or any of its components handles the message. */
+        template<typename TObject, typename TMessage>
+        constexpr bool HierarchyHandles() {
+            bool result = ListContains<TMessage, typename TypeMeta<TObject>::Handles>;
+            refl::for_each_decl<TObject>([&](auto I) {
+                using FieldType = refl::member_type<I, TObject>;
+
+                if constexpr(IsManagedComponent<FieldType>) {
+                    result = result || HierarchyHandles<typename FieldType::EntityType, TMessage>();
+                } else if constexpr(IsEmbeddedComponent<TObject, I>) {
+                    result = result || HierarchyHandles<FieldType, TMessage>();
+                }
+            });
+            return result;
+        }
+
+        /* Sends a message with a ref to each receiver, after sending it to the receiver's components. */
+        template<typename TMessage, typename TObject>
+        void SendToHierarchy(World& world, TObject& object) {
+            refl::for_each_decl<TObject>([&](auto I) {
+                using FieldType = refl::member_type<I, TObject>;
+
+                if constexpr(IsManagedComponent<FieldType>) {
+                    if constexpr(HierarchyHandles<typename FieldType::EntityType, TMessage>()) {
+                        // null if its type has been unregistered
+                        if (auto& member = refl::get<I>(object)) {
+                            SendToHierarchy<TMessage>(world, *member);
+                        }
+                    }
+                } else if constexpr(IsEmbeddedComponent<TObject, I>) {
+                    if constexpr(HierarchyHandles<FieldType, TMessage>()) {
+                        SendToHierarchy<TMessage>(world, refl::get<I>(object));
+                    }
+                }
+            });
+            if constexpr(ListContains<TMessage, typename TypeMeta<TObject>::Handles>) {
+                InvokeHandler(world, object, TMessage{.ref = world.refTo(object)});
+            }
+        }
+
         template<typename TEntity>
         EntityInterface GenerateEntityInterface();
 
@@ -174,12 +239,16 @@ namespace lpg {
         result.entitySize = sizeof(TEntity);
         result.entityAlign = alignof(TEntity);
 
-        detail::AddEmbeddedComponents<TEntity>(result.embeddedComponents);
-
-        //TODO managed components
+        detail::AddComponents<TEntity>(result);
 
         detail::AddObservables<TEntity>(result.observables);
         result.transform = detail::GetTransformOffsets<TEntity>();
+
+        if constexpr(std::is_default_constructible_v<TEntity>) {
+            result.construct = [](void* entity) {
+                std::construct_at(static_cast<TEntity*>(entity));
+            };
+        }
 
         result.destroy = [](void* entity) {
             TEntity* entityPtr = static_cast<TEntity*>(entity);
@@ -209,6 +278,17 @@ namespace lpg {
         };
 
         detail::AddMessageHandlers<TEntity>(result, typename TypeMeta<TEntity>::Handles{});
+
+        if constexpr(detail::HierarchyHandles<TEntity, PostSpawnMessage>()) {
+            result.sendPostSpawn = [](World& world, void* entity) {
+                detail::SendToHierarchy<PostSpawnMessage>(world, *static_cast<TEntity*>(entity));
+            };
+        }
+        if constexpr(detail::HierarchyHandles<TEntity, PreKillMessage>()) {
+            result.sendPreKill = [](World& world, void* entity) {
+                detail::SendToHierarchy<PreKillMessage>(world, *static_cast<TEntity*>(entity));
+            };
+        }
 
         return result;
     }

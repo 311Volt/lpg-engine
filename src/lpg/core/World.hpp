@@ -28,6 +28,9 @@ namespace lpg {
         };
 
         struct WorldData;
+        struct Page;
+        struct EntityPage;
+        struct ObjectView;
     }
 
 
@@ -35,6 +38,10 @@ namespace lpg {
      * Entity and message types are registered process-wide (see Plugin.hpp); a World only holds instances.
      * Despawning while messages are being dispatched takes effect once the outermost dispatch returns.
      * Entities spawned during a broadcast do not receive it.
+     *
+     * A Managed component is an object like any other, in the pages of its own type, with a link to its owner.
+     * The owner and all its components are constructed before any of them is sent PostSpawnMessage; this and
+     * PreKillMessage go to each component before what contains it.
      *
      * Every entity and embedded component has a descriptor: the ID of its page times the page size, plus its
      * offset in the page. Each component embedded in a page of entities has a pseudo-page for this.
@@ -72,17 +79,12 @@ namespace lpg {
                 throw;
             }
 
-
-            //TODO create pages for managed components
-            //TODO recursively spawn managed components
-            //(later)
-
             const AnyRef ref = postSpawnImpl(ent, entTypeId, result.descriptor);
 
             return {.id = ref.id, .version = ref.version};
         }
 
-        /* False if the ref does not resolve, is to an embedded component, or the entity is already due to be
+        /* False if the ref does not resolve, is to a component, or the entity is already due to be
          * despawned. Until it is destroyed, its refs still resolve. */
         bool despawnEntity(AnyRef ref);
 
@@ -101,7 +103,7 @@ namespace lpg {
             return static_cast<Result>(self.resolveImpl(detail::GetEntityTypeId<TEntity>(), ref));
         }
 
-        /* Refs to the entities and embedded components of this type which all predicates, taking TEntity&,
+        /* Refs to the entities and components of this type which all predicates, taking TEntity&,
          * accept. */
         template<typename TEntity, typename... TPredicates>
             requires (not std::same_as<std::remove_cvref_t<TPredicates>, WithinRadius> && ...)
@@ -220,6 +222,51 @@ namespace lpg {
         int32_t getFreePageId(int entityTypeId);
         detail::ReserveEntityResult reserveEntity(int32_t entityTypeId);
 
+        /* The ID of a page is what these take. entityPageAt throws if it is not that of an EntityPage,
+         * entityPageIf returns null then, and entityPageOf finds the EntityPage holding the objects of any page
+         * which is in use. */
+        [[nodiscard]] detail::EntityPage& entityPageAt(size_t pageId) const;
+        [[nodiscard]] detail::EntityPage* entityPageIf(size_t pageId) const;
+        [[nodiscard]] detail::EntityPage& entityPageOf(size_t pageId) const;
+        /* Null if there is no live entity or component at this descriptor. */
+        [[nodiscard]] detail::Page* findPage(EntityDescriptor descriptor) const;
+        /* As above, but null for embedded components as well. */
+        [[nodiscard]] detail::EntityPage* findEntityPage(EntityDescriptor descriptor) const;
+        /* The descriptor must be of a live object. */
+        [[nodiscard]] detail::ObjectView viewOf(EntityDescriptor descriptor) const;
+        /* The type tells a component apart from whatever contains it at the same address. */
+        [[nodiscard]] detail::ObjectView locate(int32_t entityTypeId, const void* address) const;
+
+        void bindId(EntityID id, EntityDescriptor descriptor);
+        std::optional<EntityID> unbindId(EntityDescriptor descriptor);
+        /* The descriptor must be of a live object. Only those which a ref has been asked for have an ID. */
+        AnyRef refOf(EntityDescriptor descriptor);
+        [[nodiscard]] std::optional<EntityDescriptor> resolve(AnyRef ref) const;
+        /* Invalidates the refs to this descriptor. */
+        void retireId(EntityDescriptor descriptor);
+        /* Those of an entity and its embedded components. */
+        void retireIds(const detail::EntityPage& page, int offset);
+
+        /* Creates the Managed components of an entity, and theirs. */
+        void spawnManaged(EntityDescriptor descriptor);
+        /* The Managed component which a member of the entity at this descriptor holds, if any. */
+        [[nodiscard]] std::optional<EntityDescriptor> managedBy(EntityDescriptor descriptor, const ManagedInfo& member) const;
+        /* Destroys an entity and its Managed components, without sending messages. */
+        void destroyHierarchy(EntityDescriptor descriptor);
+        /* Empties the member which holds this entity, if it is a Managed component. */
+        void removeFromOwner(EntityDescriptor descriptor);
+        /* Restores the links with the owner and the Managed components of an entity which was moved here. */
+        void relinkManaged(EntityDescriptor descriptor);
+
+        /* Of what contains this object: the entity or component it is embedded in, or its owner. */
+        [[nodiscard]] std::optional<EntityDescriptor> containerOf(EntityDescriptor descriptor) const;
+        [[nodiscard]] alia::vec3f worldPositionOf(EntityDescriptor descriptor) const;
+        /* Identity for nothing. */
+        [[nodiscard]] alia::transform worldTransformOf(std::optional<EntityDescriptor> descriptor) const;
+
+        void markMoved(detail::EntityPage& page, int offset);
+        /* Updates the grids for an entity, its components and theirs. */
+        void reindex(EntityDescriptor descriptor);
 
         std::unique_ptr<detail::WorldData> worldData_;
     };

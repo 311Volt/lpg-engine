@@ -38,7 +38,7 @@ Type registries are process-wide and a `World` holds only instances. Unregisteri
 
 ## Entities and messages
 
-- Entities are aggregates and messages are plain structs. Composition is by embedded members, and type-specific behaviour is reached through the function pointers in `EntityInterface`, never through virtual functions.
+- Entities are aggregates and messages are plain structs. Composition is by embedded or `Managed` members, which differ only in data layout, and type-specific behaviour is reached through the function pointers in `EntityInterface`, never through virtual functions.
 - State which the engine must react to is an `Observable` data member. A transform is made of the optional members `position`, `rotation` and `scale` (`Transform.hpp`), relative to whatever contains a component.
 - Registries identify types by unqualified name. An ID stays with its type for the life of the process, so modules may cache it.
 - A message type is registered before the entity types which handle it, and a component type before the entity types which embed it.
