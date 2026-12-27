@@ -218,8 +218,9 @@ namespace lpg {
     }
 
     /*
-     * A component which is stored with the other objects of its type, not inside what contains it. It differs
-     * from an embedded component only in that layout: the World creates and destroys it along with its owner.
+     * A component which is stored in an array of its own type beside the page of its owner, not inside what
+     * contains it. It differs from an embedded component only in that layout: the World creates and destroys it
+     * along with its owner.
      *
      * It is null outside a World. Copying, moving or assigning the owner does not affect the component.
      */

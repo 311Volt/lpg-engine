@@ -9,6 +9,7 @@
 #include "../util/ArrayMap.hpp"
 #include "../util/SpatialGrid.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <deque>
@@ -17,6 +18,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <unordered_set>
 #include <variant>
@@ -30,7 +32,6 @@ namespace lpg {
         static constexpr inline unsigned EntityPageSize = 256;
         static constexpr inline unsigned LogEntityPageSize = 8;
         static_assert(EntityPageSize == (1 << LogEntityPageSize));
-        static constexpr inline EntityDescriptor NoOwner = ~EntityDescriptor{0};
 
         struct AlignedDeleter {
             std::align_val_t align {};
@@ -39,59 +40,64 @@ namespace lpg {
             }
         };
 
-        struct EntityPage;
+        struct OwningEntityPage;
+
+        /* Objects of one type at a fixed stride, one for each offset of a page. */
+        struct ObjectArray {
+            std::byte* first; // the one at offset 0
+            int32_t stride;
+            int32_t entityTypeId;
+
+            [[nodiscard]] std::byte* at(int offset) const {
+                return first + static_cast<size_t>(offset) * stride;
+            }
+
+            /* Of the object which contains this address. */
+            [[nodiscard]] int offsetOf(const void* address) const {
+                return static_cast<int>((static_cast<const std::byte*>(address) - first) / stride);
+            }
+        };
 
         struct PageSite: ObservationSite {
             World* world;
-            EntityPage* page;
-            int32_t ownerTypeId;
-            int32_t ownerOffset; // from the start of the entity
+            OwningEntityPage* page;
+            ObjectArray receivers; // the entities or embedded components which have the member
             bool isTransformPart;
             bool handlesChange;
         };
 
-        /* The objects of one type at a fixed stride. */
-        struct Page {
-            int32_t entityTypeId;
-            std::byte* objects; // the one at offset 0
-            int32_t stride;
-
-            void* entityPtr(int offset) const {
-                return objects + static_cast<size_t>(offset) * stride;
-            }
-        };
-
         /*
-         * The page of entities which are not embedded in others. The storage is allocated up front, so entities
-         * never move while they live.
+         * The page of entities which are not components. The storage is allocated up front, so entities never
+         * move while they live.
          *
-         * It is followed by a PseudoPage for each component embedded in its entity type, at any depth: the
-         * component at index i of EntityInterface::embeddedComponents has page ID pageId + 1 + i.
+         * It is followed by a page for each component of its entity type, at any depth, whether embedded or
+         * Managed. Together they are a group, in which this page has index 0. Offset N of every page of a group
+         * belongs to the entity at offset N of this one, so occupancy is only kept here.
          */
-        struct EntityPage: Page {
+        struct OwningEntityPage {
+            ObjectArray objects;
+            TransformOffsets transform;
+
             int32_t pageId;
-            int32_t numPseudoPages;
+            int32_t numComponentPages;
+
+            /* of the whole group: the entities, then an array for each Managed component */
             std::unique_ptr<std::byte, AlignedDeleter> storage;
 
-            /* for Managed components, the descriptor of the object which has the member */
-            std::array<EntityDescriptor, EntityPageSize> owners;
+            /* Parallel to the observables of the entity type, followed by those of each Managed component. */
+            std::vector<PageSite> sites {};
+
+            /* False once the type of a Managed component has been unregistered, which leaves its page out of the
+             * group. Such a group is freed along with its last entity. */
+            bool acceptsEntities = true;
 
             int32_t numActiveEntities = 0;
 
             std::array<uint64_t, (EntityPageSize + 63) / 64> occupancy {};
 
-            std::vector<PageSite> sites {}; // parallel to the observables of the entity type
-
             /* entities with a transform which changed since the grids were last brought up to date */
             std::array<uint64_t, (EntityPageSize + 63) / 64> moved {};
             bool queuedForReindex = false;
-
-            EntityPage(int32_t entityTypeId, int32_t pageId, int32_t numPseudoPages,
-                    std::unique_ptr<std::byte, AlignedDeleter> memory, int32_t stride):
-                Page{entityTypeId, memory.get(), stride}, pageId(pageId), numPseudoPages(numPseudoPages),
-                storage(std::move(memory)) {
-                owners.fill(NoOwner);
-            }
 
             [[nodiscard]] static uint64_t bitOf(int offset) {
                 return uint64_t{1} << (offset % 64);
@@ -130,7 +136,7 @@ namespace lpg {
                 ++numActiveEntities; //the check at the beginning guarantees that we have an empty slot here
 
                 return PageReserveEntityResult{
-                    .entity = entityPtr(off),
+                    .entity = objects.at(off),
                     .offset = off
                 };
             }
@@ -179,53 +185,110 @@ namespace lpg {
             }
         };
 
-        /* The page of one embedded component of the entities of an EntityPage, so that the components have
-         * descriptors of their own. Offset N is the component of the entity at offset N. */
-        struct PseudoPage: Page {
-            EntityPage* parent; // of the outermost entity, however deeply the component is nested
-            int32_t componentIndex; // counted from 1, so that the page ID is that of the parent plus this
+        /* The components which are embedded at one place, in entities or in Managed components. */
+        struct EmbeddedEntityPage {
+            ObjectArray objects;
+            TransformOffsets transform;
+            OwningEntityPage* owner; // of the group
+            int32_t parent; // index in the group of the page of what contains these
             int32_t objectSize;
         };
 
-        /* An EntityPage is allocated separately, since it is pointed to and must not move when the slots do. */
-        using PageSlot = std::variant<std::monostate, std::unique_ptr<EntityPage>, PseudoPage>;
+        /* The Managed components which one member holds. */
+        struct ManagedEntityPage {
+            ObjectArray objects;
+            TransformOffsets transform;
+            OwningEntityPage* owner;
+            int32_t parent;
+            int32_t memberOffset; // of the Managed member, from the start of the object in the parent page
+            ManagedBase* (*getMember)(void* member);
+            int32_t firstSite; // index in the sites of the owner
+        };
+
+        /* What a page ID stands for, nothing if it is not in use. The accessors are for IDs which are in use. */
+        class EntityPage: public std::variant<
+            std::monostate, std::unique_ptr<OwningEntityPage>, EmbeddedEntityPage, ManagedEntityPage> {
+            decltype(auto) visitComponentPage(auto&& fn) const {
+                const auto* embedded = std::get_if<EmbeddedEntityPage>(this);
+                return embedded ? fn(*embedded) : fn(std::get<ManagedEntityPage>(*this));
+            }
+
+            decltype(auto) visitPage(auto&& fn) const {
+                auto* page = owning();
+                return page ? fn(*page) : visitComponentPage(fn);
+            }
+
+        public:
+            using variant::variant;
+
+            [[nodiscard]] bool isInUse() const {
+                return not std::holds_alternative<std::monostate>(*this);
+            }
+
+            /* Whether these are objects which the World creates, rather than parts of others. */
+            [[nodiscard]] bool isStored() const {
+                return isInUse() && not std::holds_alternative<EmbeddedEntityPage>(*this);
+            }
+
+            /* Null for the pages of components. */
+            [[nodiscard]] OwningEntityPage* owning() const {
+                const auto* page = std::get_if<std::unique_ptr<OwningEntityPage>>(this);
+                return page ? page->get() : nullptr;
+            }
+
+            [[nodiscard]] const ObjectArray& objects() const {
+                return visitPage([](const auto& page) -> const ObjectArray& { return page.objects; });
+            }
+
+            [[nodiscard]] const TransformOffsets& transform() const {
+                return visitPage([](const auto& page) -> const TransformOffsets& { return page.transform; });
+            }
+
+            /* The first page of the group. */
+            [[nodiscard]] OwningEntityPage& owner() const {
+                auto* page = owning();
+                return page ? *page : *visitComponentPage([](const auto& page) { return page.owner; });
+            }
+
+            /* Index in the group of the page of what contains these components. */
+            [[nodiscard]] int32_t parent() const {
+                return visitComponentPage([](const auto& page) { return page.parent; });
+            }
+        };
+
+        /* All that is needed to resolve a ref, so that World::at does not have to look at any page. */
+        struct IdSlot {
+            void* object = nullptr; // null while the ID is not in use
+            EntityVersionNumber version = 0;
+            int32_t entityTypeId = -1;
+        };
 
         struct TypeStorage {
-            std::vector<int> pages; // including pseudo-pages
+            std::vector<int> pages; // including those of components
             std::set<int> freePages;
         };
 
         struct WorldData {
-            std::vector<PageSlot> entityPages_; // indexed by page ID
+            std::vector<EntityPage> entityPages_; // indexed by page ID
             std::map<int32_t, TypeStorage> types_;
             /* by the type which has the position, whether standalone or a component; only types which have
              * been queried by radius */
             std::map<int32_t, SpatialGrid<void*>> grids_;
-            std::vector<EntityPage*> movedPages;
-            std::map<const std::byte*, EntityPage*> pagesByAddress_;
+            std::vector<OwningEntityPage*> movedPages;
+            std::map<const std::byte*, OwningEntityPage*> groupsByAddress_; // by the start of their storage
             float spatialCellSize;
 
-            /* Only descriptors which a ref has been asked for have an ID. */
-            ArrayMap<int64_t, EntityDescriptor> idToDescriptor_;
+            /* Only descriptors which a ref has been asked for have an ID. ID 0 is for refs to nothing. */
+            std::vector<IdSlot> ids_ = std::vector<IdSlot>(1); // of every ID ever used
+            std::vector<EntityDescriptor> idToDescriptor_ = std::vector<EntityDescriptor>(1); // parallel to ids_
             ArrayMap<int64_t, EntityID> descriptorToId_;
-            ArrayMap<int64_t, EntityVersionNumber> idToVersion_; // of every ID ever used
             std::vector<EntityID> freeIds;
-            EntityID nextId = 1; // 0 is for refs to nothing
 
             int dispatchDepth = 0;
             std::deque<EntityDescriptor> despawnQueue;
             std::unordered_set<EntityDescriptor> pendingDespawns;
             std::optional<int32_t> purgingType;
 
-        };
-
-        /* An entity or one of its embedded components. */
-        struct ObjectView {
-            const EntityInterface* interface;
-            std::byte* entity;
-            int object; // index in embeddedComponents, -1 for the entity
-            EntityPage* page;
-            int offset;
         };
 
         struct DispatchScope {
@@ -250,44 +313,81 @@ namespace lpg {
         };
     }
 
-    namespace {
-        /* An entity and its components are numbered: -1 for the entity, else the index of the component. */
-        constexpr int RootObject = -1;
-        constexpr int NoObject = -2;
-
-        /* The descriptor of an object of the entity at this offset of a page. */
-        EntityDescriptor descriptorOf(const detail::EntityPage& page, int offset, int object) {
-            const int pageId = page.pageId + 1 + object; // RootObject is -1
-            return static_cast<EntityDescriptor>(pageId * detail::EntityPageSize + offset);
-        }
-
-        /* For the entity at this offset of a page and each of its components. */
-        void forEachDescriptor(const detail::EntityPage& page, int offset, auto&& fn) {
-            for (int object = RootObject; object < page.numPseudoPages; ++object) {
-                fn(object, descriptorOf(page, offset, object));
-            }
-        }
-
-        int parentOf(const EntityInterface& interface, int object) {
-            return object == RootObject ? NoObject : interface.embeddedComponents[object].parent;
-        }
-
-        int offsetOf(const EntityInterface& interface, int object) {
-            return object == RootObject ? 0 : interface.embeddedComponents[object].offset;
-        }
-
-        const detail::TransformOffsets& transformOffsetsOf(const EntityInterface& interface, int object) {
-            return object == RootObject ? interface.transform : interface.embeddedComponents[object].transform;
-        }
-
-    }
-
     static const EntityInterface& requireInterface(int32_t entityTypeId) {
         const auto* interface = EntityRegistry::instance().findInterface(entityTypeId);
         if (not interface) {
             throw std::runtime_error(std::format("No entity type with ID {} is registered", entityTypeId));
         }
         return *interface;
+    }
+
+    namespace {
+        /* The descriptor of the object at this offset of the page with this index in the group. */
+        EntityDescriptor descriptorOf(const detail::OwningEntityPage& group, int index, int offset) {
+            return static_cast<EntityDescriptor>((group.pageId + index) * detail::EntityPageSize + offset);
+        }
+
+        /* The pages of components of a group, worked out before anything is allocated. */
+        struct GroupLayout {
+            struct ComponentPage {
+                int32_t entityTypeId;
+                int32_t parent; // index in the group
+                size_t start; // of the object at offset 0, from the start of the storage
+                int32_t stride;
+                detail::TransformOffsets transform;
+                /* one of these is null */
+                const ComponentInfo* embedded;
+                const ManagedInfo* managed;
+                int32_t memberOffset; // see ManagedEntityPage
+            };
+
+            std::vector<ComponentPage> components; // the one at i has index i + 1 in the group
+            size_t storageSize = 0;
+            size_t storageAlign = 1;
+
+            explicit GroupLayout(const EntityInterface& entity) {
+                addComponents(entity, 0, addArray(entity));
+            }
+
+        private:
+            /* Returns where it starts. */
+            size_t addArray(const EntityInterface& type) {
+                const size_t align = type.entityAlign;
+                const size_t start = (storageSize + align - 1) / align * align;
+                storageSize = start + static_cast<size_t>(type.entitySize) * detail::EntityPageSize;
+                storageAlign = std::max(storageAlign, align);
+                return start;
+            }
+
+            /* Those of the entities or Managed components in the page with this index, whose array starts here. */
+            void addComponents(const EntityInterface& type, int32_t index, size_t start) {
+                for (const auto& info: type.embeddedComponents) {
+                    components.push_back({
+                        .entityTypeId = info.entityTypeId,
+                        .parent = index + 1 + info.parent, // -1 stands for the page itself
+                        .start = start + info.offset,
+                        .stride = type.entitySize,
+                        .transform = info.transform,
+                        .embedded = &info,
+                    });
+                }
+                for (const auto& info: type.managedComponents) {
+                    const auto& component = requireInterface(info.entityTypeId);
+                    const size_t componentStart = addArray(component);
+                    components.push_back({
+                        .entityTypeId = info.entityTypeId,
+                        .parent = index + 1 + info.parent,
+                        .start = componentStart,
+                        .stride = component.entitySize,
+                        .transform = component.transform,
+                        .managed = &info,
+                        .memberOffset = info.offset
+                            - (info.parent < 0 ? 0 : type.embeddedComponents[info.parent].offset),
+                    });
+                    addComponents(component, static_cast<int32_t>(components.size()), componentStart);
+                }
+            }
+        };
     }
 
     World::World(float spatialCellSize): worldData_(std::make_unique<detail::WorldData>()) {
@@ -299,71 +399,40 @@ namespace lpg {
     World::~World() {
         EntityRegistry::instance().detachWorld(*this);
 
-        for (auto& slot: worldData_->entityPages_) {
-            auto* entityPage = std::get_if<std::unique_ptr<detail::EntityPage>>(&slot);
-            if (not entityPage) {
-                continue;
-            }
-            auto& page = **entityPage;
-            for (int i = 0; i < detail::EntityPageSize; i++) {
-                // Managed components go along with their owners
-                if (page.isEntityPresent(i) && page.owners[i] == detail::NoOwner) {
-                    destroyHierarchy(descriptorOf(page, i, RootObject));
-                }
+        for (size_t pageId = 0; pageId < worldData_->entityPages_.size(); ++pageId) {
+            if (auto* page = worldData_->entityPages_[pageId].owning()) {
+                destroyEntities(*page);
             }
         }
     }
 
-    detail::EntityPage& World::entityPageAt(size_t pageId) const {
-        return *std::get<std::unique_ptr<detail::EntityPage>>(worldData_->entityPages_.at(pageId));
+    std::span<detail::EntityPage> World::pagesOf(const detail::OwningEntityPage& group) const {
+        return std::span(worldData_->entityPages_).subspan(group.pageId, group.numComponentPages + 1);
     }
 
-    detail::EntityPage* World::entityPageIf(size_t pageId) const {
-        auto* slot = std::get_if<std::unique_ptr<detail::EntityPage>>(&worldData_->entityPages_.at(pageId));
-        return slot ? slot->get() : nullptr;
-    }
-
-    detail::EntityPage& World::entityPageOf(size_t pageId) const {
-        if (auto* pseudoPage = std::get_if<detail::PseudoPage>(&worldData_->entityPages_[pageId])) {
-            return *pseudoPage->parent;
-        }
-        return entityPageAt(pageId);
-    }
-
-    detail::Page* World::findPage(EntityDescriptor descriptor) const {
-        const size_t pageId = descriptor / detail::EntityPageSize;
+    detail::OwningEntityPage* World::findEntity(EntityDescriptor descriptor) const {
+        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
         if (pageId >= worldData_->entityPages_.size()) {
             return nullptr;
         }
-        detail::Page* page = entityPageIf(pageId);
-        if (not page) {
-            page = std::get_if<detail::PseudoPage>(&worldData_->entityPages_[pageId]);
-        }
-        if (not page || not entityPageOf(pageId).isEntityPresent(descriptor % detail::EntityPageSize)) {
-            return nullptr;
-        }
-        return page;
+        auto* page = worldData_->entityPages_[pageId].owning();
+        return page && page->isEntityPresent(static_cast<int>(offset)) ? page : nullptr;
     }
 
-    detail::EntityPage* World::findEntityPage(EntityDescriptor descriptor) const {
-        return findPage(descriptor) ? entityPageIf(descriptor / detail::EntityPageSize) : nullptr;
-    }
-
-    detail::ObjectView World::viewOf(EntityDescriptor descriptor) const {
-        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        auto& page = entityPageOf(pageId);
-        return {
-            .interface = &requireInterface(page.entityTypeId),
-            .entity = static_cast<std::byte*>(page.entityPtr(offset)),
-            .object = static_cast<int>(pageId) - page.pageId - 1,
-            .page = &page,
-            .offset = static_cast<int>(offset),
-        };
+    detail::ManagedBase& World::memberOf(const detail::ManagedEntityPage& page, int offset) const {
+        const auto& parent = pagesOf(*page.owner)[page.parent];
+        return *page.getMember(parent.objects().at(offset) + page.memberOffset);
     }
 
     void World::bindId(EntityID id, EntityDescriptor descriptor) {
-        worldData_->idToDescriptor_[id] = descriptor;
-        worldData_->descriptorToId_[descriptor] = id;
+        auto& data = *worldData_;
+        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
+        const auto& objects = data.entityPages_[pageId].objects();
+
+        data.ids_[id].object = objects.at(static_cast<int>(offset));
+        data.ids_[id].entityTypeId = objects.entityTypeId;
+        data.idToDescriptor_[id] = descriptor;
+        data.descriptorToId_[descriptor] = id;
     }
 
     std::optional<EntityID> World::unbindId(EntityDescriptor descriptor) {
@@ -373,7 +442,7 @@ namespace lpg {
         }
         const EntityID id = data.descriptorToId_.at(descriptor);
         data.descriptorToId_.erase(descriptor);
-        data.idToDescriptor_.erase(id);
+        data.ids_[id].object = nullptr;
         return id;
     }
 
@@ -382,7 +451,9 @@ namespace lpg {
         if (not data.descriptorToId_.contains(descriptor)) {
             EntityID id;
             if (data.freeIds.empty()) {
-                id = data.nextId++;
+                id = static_cast<EntityID>(data.ids_.size());
+                data.ids_.emplace_back();
+                data.idToDescriptor_.emplace_back();
             } else {
                 id = data.freeIds.back();
                 data.freeIds.pop_back();
@@ -390,143 +461,92 @@ namespace lpg {
             bindId(id, descriptor);
         }
         const EntityID id = data.descriptorToId_.at(descriptor);
-        return {.id = id, .version = data.idToVersion_[id]};
+        return {.id = id, .version = data.ids_[id].version};
     }
 
     std::optional<EntityDescriptor> World::resolve(AnyRef ref) const {
         const auto& data = *worldData_;
-        if (not data.idToDescriptor_.contains(ref.id) || data.idToVersion_.at(ref.id) != ref.version) {
+        if (ref.id >= data.ids_.size() || not data.ids_[ref.id].object || data.ids_[ref.id].version != ref.version) {
             return std::nullopt;
         }
-        return data.idToDescriptor_.at(ref.id);
+        return data.idToDescriptor_[ref.id];
     }
 
     void World::retireId(EntityDescriptor descriptor) {
         if (auto id = unbindId(descriptor)) {
-            ++worldData_->idToVersion_[*id];
+            ++worldData_->ids_[*id].version;
             worldData_->freeIds.push_back(*id);
         }
     }
 
-    void World::retireIds(const detail::EntityPage& page, int offset) {
-        forEachDescriptor(page, offset, [&](int, EntityDescriptor descriptor) {
-            retireId(descriptor);
-        });
-    }
+    void World::constructComponents(detail::OwningEntityPage& group, int offset) {
+        attachObject(group, 0, offset);
+        markMoved(group, offset);
 
-    std::optional<EntityDescriptor> World::managedBy(EntityDescriptor descriptor, const ManagedInfo& member) const {
-        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        auto* entity = static_cast<std::byte*>(entityPageAt(pageId).entityPtr(offset));
-        return resolve(member.get(entity + member.offset)->ref_);
-    }
-
-    void World::spawnManaged(EntityDescriptor descriptor) {
-        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        auto& page = entityPageAt(pageId);
-        auto* entity = static_cast<std::byte*>(page.entityPtr(offset));
-
-        for (const auto& info: requireInterface(page.entityTypeId).managedComponents) {
-            const auto reserved = reserveEntity(info.entityTypeId);
-            try {
-                requireInterface(info.entityTypeId).construct(reserved.entity);
-            } catch (...) {
-                releaseEntity(reserved.descriptor);
-                throw;
-            }
-            auto [childPageId, childOffset] = DecomposeEntityDescriptor(reserved.descriptor);
-            entityPageAt(childPageId).owners[childOffset] = descriptorOf(page, offset, info.parent);
-            attachEntity(reserved.descriptor);
-
-            detail::ManagedBase& member = *info.get(entity + info.offset);
-            member.object_ = reserved.entity;
-            member.ref_ = refOf(reserved.descriptor);
-
-            spawnManaged(reserved.descriptor);
-        }
-    }
-
-    void World::destroyHierarchy(EntityDescriptor descriptor) {
-        // found before anything is destroyed, listing owners before their components
-        std::vector<EntityDescriptor> entities {descriptor};
-        for (size_t i = 0; i < entities.size(); ++i) {
-            const auto view = viewOf(entities[i]);
-            for (const auto& info: view.interface->managedComponents) {
-                if (auto component = managedBy(entities[i], info)) {
-                    entities.push_back(*component);
+        int index = 1;
+        try {
+            for (; index <= group.numComponentPages; ++index) {
+                // looked up each time, since constructors may do anything
+                const auto* page = std::get_if<detail::ManagedEntityPage>(&pagesOf(group)[index]);
+                if (not page) {
+                    continue;
                 }
+                void* object = page->objects.at(offset);
+                detail::ManagedBase& member = memberOf(*page, offset);
+                requireInterface(page->objects.entityTypeId).construct(object);
+                attachObject(group, index, offset);
+                member.object_ = object;
+                member.ref_ = refOf(descriptorOf(group, index, offset));
             }
-        }
-
-        for (const EntityDescriptor entity: entities) {
-            detachEntity(entity);
-        }
-        // as with embedded components, they still exist while their owner is being destroyed
-        for (const EntityDescriptor entity: entities) {
-            const auto view = viewOf(entity);
-            view.interface->destroy(view.entity);
-        }
-        for (const EntityDescriptor entity: entities) {
-            releaseEntity(entity);
+        } catch (...) {
+            destroyObjects(group, offset, 0, index);
+            releaseEntity(descriptorOf(group, 0, offset));
+            throw;
         }
     }
 
-    void World::removeFromOwner(EntityDescriptor descriptor) {
-        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        const EntityDescriptor owner = entityPageAt(pageId).owners[offset];
-        if (owner == detail::NoOwner) {
-            return;
+    void World::destroyObjects(detail::OwningEntityPage& group, int offset, int beginIndex, int endIndex) {
+        for (int index = beginIndex; index < endIndex; ++index) {
+            detachObject(group, index, offset);
         }
-        const auto view = viewOf(owner);
-        for (const auto& info: view.interface->managedComponents) {
-            if (info.parent != view.object) {
-                continue;
-            }
-            detail::ManagedBase& member = *info.get(view.entity + info.offset);
-            if (resolve(member.ref_) == descriptor) {
-                member.object_ = nullptr;
-                member.ref_ = {};
+        // as with embedded components, Managed ones still exist while their owner is being destroyed
+        for (int index = beginIndex; index < endIndex; ++index) {
+            const auto& page = pagesOf(group)[index];
+            if (page.isStored()) {
+                const auto objects = page.objects();
+                requireInterface(objects.entityTypeId).destroy(objects.at(offset));
             }
         }
     }
 
-    void World::relinkManaged(EntityDescriptor descriptor) {
-        const auto moved = viewOf(descriptor);
-        const EntityDescriptor owner = moved.page->owners[moved.offset];
-        if (owner != detail::NoOwner) {
-            const auto view = viewOf(owner);
-            for (const auto& info: view.interface->managedComponents) {
-                detail::ManagedBase& member = *info.get(view.entity + info.offset);
-                if (info.parent == view.object && resolve(member.ref_) == descriptor) {
-                    member.object_ = moved.entity;
-                }
-            }
-        }
-        for (const auto& info: moved.interface->managedComponents) {
-            if (auto component = managedBy(descriptor, info)) {
-                auto [pageId, offset] = DecomposeEntityDescriptor(*component);
-                entityPageAt(pageId).owners[offset] = descriptorOf(*moved.page, moved.offset, info.parent);
+    void World::destroyEntity(detail::OwningEntityPage& group, int offset) {
+        destroyObjects(group, offset, 0, group.numComponentPages + 1);
+        releaseEntity(descriptorOf(group, 0, offset));
+    }
+
+    void World::destroyEntities(detail::OwningEntityPage& group) {
+        for (auto [beg, end]: group.getActiveRanges()) {
+            for (int i = beg; i < end; i++) {
+                destroyEntity(group, i);
             }
         }
     }
 
     std::optional<EntityDescriptor> World::containerOf(EntityDescriptor descriptor) const {
-        const auto view = viewOf(descriptor);
-        if (view.object != RootObject) {
-            return descriptorOf(*view.page, view.offset, parentOf(*view.interface, view.object));
-        }
-        const EntityDescriptor owner = view.page->owners[view.offset];
-        if (owner == detail::NoOwner) {
+        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
+        const auto& page = worldData_->entityPages_[pageId];
+        if (page.owning()) {
             return std::nullopt;
         }
-        return owner;
+        return descriptorOf(page.owner(), page.parent(), static_cast<int>(offset));
     }
 
     alia::vec3f World::worldPositionOf(EntityDescriptor descriptor) const {
         alia::vec3f point {};
         for (std::optional<EntityDescriptor> next = descriptor; next; next = containerOf(*next)) {
-            const auto view = viewOf(*next);
-            point = transformOffsetsOf(*view.interface, view.object).apply(
-                view.entity + offsetOf(*view.interface, view.object), point);
+            auto [pageId, offset] = DecomposeEntityDescriptor(*next);
+            const auto& page = worldData_->entityPages_[pageId];
+            point = page.transform().apply(page.objects().at(static_cast<int>(offset)), point);
         }
         return point;
     }
@@ -534,48 +554,57 @@ namespace lpg {
     alia::transform World::worldTransformOf(std::optional<EntityDescriptor> descriptor) const {
         alia::transform result = alia::transform::identity();
         for (; descriptor; descriptor = containerOf(*descriptor)) {
-            const auto view = viewOf(*descriptor);
-            result.then(transformOffsetsOf(*view.interface, view.object).matrix(
-                view.entity + offsetOf(*view.interface, view.object)));
+            auto [pageId, offset] = DecomposeEntityDescriptor(*descriptor);
+            const auto& page = worldData_->entityPages_[pageId];
+            result.then(page.transform().matrix(page.objects().at(static_cast<int>(offset))));
         }
         return result;
     }
 
-    void World::markMoved(detail::EntityPage& page, int offset) {
-        page.moved[offset / 64] |= detail::EntityPage::bitOf(offset);
+    void World::markMoved(detail::OwningEntityPage& page, int offset) {
+        page.moved[offset / 64] |= detail::OwningEntityPage::bitOf(offset);
         if (not page.queuedForReindex) {
             worldData_->movedPages.push_back(&page);
             page.queuedForReindex = true;
         }
     }
 
-    void World::reindex(EntityDescriptor descriptor) {
-        const auto view = viewOf(descriptor);
-        const auto& interface = *view.interface;
-
-        for (int object = RootObject; object < std::ssize(interface.embeddedComponents); ++object) {
-            if (transformOffsetsOf(interface, object).position < 0) {
+    void World::reindex(const detail::OwningEntityPage& group, int offset) {
+        const auto pages = pagesOf(group);
+        for (int index = 0; index < std::ssize(pages); ++index) {
+            const auto& page = pages[index];
+            if (not page.isInUse() || page.transform().position < 0) {
                 continue;
             }
-            const int typeId = object == RootObject ? view.page->entityTypeId : interface.embeddedComponents[object].entityTypeId;
-            if (auto it = worldData_->grids_.find(typeId); it != worldData_->grids_.end()) {
-                it->second.set(view.entity + offsetOf(interface, object),
-                    worldPositionOf(descriptorOf(*view.page, view.offset, object)));
-            }
-        }
-        // they move along with their owner
-        for (const auto& info: interface.managedComponents) {
-            if (auto component = managedBy(descriptor, info)) {
-                reindex(*component);
+            if (auto it = worldData_->grids_.find(page.objects().entityTypeId); it != worldData_->grids_.end()) {
+                it->second.set(page.objects().at(offset), worldPositionOf(descriptorOf(group, index, offset)));
             }
         }
     }
 
 
-    static void assertPagesCompatible(const detail::EntityPage& page1, const detail::EntityPage& page2) {
-        if (page1.entityTypeId != page2.entityTypeId) {
+    /* Component types which have been unregistered since can make groups of the same entity type differ. */
+    static void assertPagesCompatible(std::span<const detail::EntityPage> group1, std::span<const detail::EntityPage> group2) {
+        const bool compatible = std::ranges::equal(group1, group2, [&](const auto& page1, const auto& page2) {
+            if (page1.index() != page2.index() || not page1.isInUse()) {
+                return page1.index() == page2.index();
+            }
+            const auto& objects1 = page1.objects();
+            const auto& objects2 = page2.objects();
+            return objects1.entityTypeId == objects2.entityTypeId && objects1.stride == objects2.stride
+                && objects1.first - group1[0].objects().first == objects2.first - group2[0].objects().first;
+        });
+        if (not compatible) {
             throw std::runtime_error("Pages are not compatible");
         }
+    }
+
+    detail::OwningEntityPage& World::requireOwningPage(size_t pageId) const {
+        auto* page = worldData_->entityPages_.at(pageId).owning();
+        if (not page) {
+            throw std::runtime_error("Components can only be moved along with their entity");
+        }
+        return *page;
     }
 
     void World::relocateEntity(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor) {
@@ -584,82 +613,85 @@ namespace lpg {
         auto [dstPageId, dstOff] = DecomposeEntityDescriptor(targetDescriptor);
         auto [srcPageId, srcOff] = DecomposeEntityDescriptor(sourceDescriptor);
 
-        auto& dstPage = entityPageAt(dstPageId);
-        auto& srcPage = entityPageAt(srcPageId);
+        auto& dstPage = requireOwningPage(dstPageId);
+        auto& srcPage = requireOwningPage(srcPageId);
+        const auto dstGroup = pagesOf(dstPage);
+        const auto srcGroup = pagesOf(srcPage);
 
-        assertPagesCompatible(srcPage, dstPage);
+        assertPagesCompatible(srcGroup, dstGroup);
 
         if (dstPage.isEntityPresent(dstOff) || not srcPage.isEntityPresent(srcOff)) {
             throw std::runtime_error("invalid relocation");
         }
 
-        const auto& interface = requireInterface(srcPage.entityTypeId);
-
-        void* dst = dstPage.entityPtr(dstOff);
-        void* src = srcPage.entityPtr(srcOff);
-
-        interface.move(dst, src);
-        detachEntity(sourceDescriptor);
-        // moving leaves Managed members alone
-        for (const auto& info: interface.managedComponents) {
-            detail::ManagedBase& to = *info.get(static_cast<std::byte*>(dst) + info.offset);
-            detail::ManagedBase& from = *info.get(static_cast<std::byte*>(src) + info.offset);
-            to.object_ = from.object_;
-            to.ref_ = from.ref_;
+        for (int index = 0; index < std::ssize(srcGroup); ++index) {
+            if (not srcGroup[index].isStored()) {
+                continue;
+            }
+            void* dst = dstGroup[index].objects().at(dstOff);
+            requireInterface(srcGroup[index].objects().entityTypeId).move(dst, srcGroup[index].objects().at(srcOff));
+            // moving leaves Managed members alone
+            if (const auto* page = std::get_if<detail::ManagedEntityPage>(&dstGroup[index])) {
+                detail::ManagedBase& to = memberOf(*page, dstOff);
+                to.object_ = dst;
+                to.ref_ = memberOf(std::get<detail::ManagedEntityPage>(srcGroup[index]), srcOff).ref_;
+            }
         }
-        dstPage.owners[dstOff] = srcPage.owners[srcOff];
-        interface.destroy(src);
-        attachEntity(targetDescriptor);
+        destroyObjects(srcPage, srcOff, 0, static_cast<int>(srcGroup.size()));
 
-        dstPage.occupancy[dstOff / 64] |= detail::EntityPage::bitOf(dstOff);
+        dstPage.occupancy[dstOff / 64] |= detail::OwningEntityPage::bitOf(dstOff);
         ++dstPage.numActiveEntities;
         if (dstPage.isFull()) {
-            data.types_[dstPage.entityTypeId].freePages.erase(dstPage.pageId);
+            data.types_[dstPage.objects.entityTypeId].freePages.erase(dstPage.pageId);
         }
-        forEachDescriptor(srcPage, srcOff, [&](int object, EntityDescriptor descriptor) {
-            if (auto id = unbindId(descriptor)) {
-                bindId(*id, descriptorOf(dstPage, dstOff, object));
+        for (int index = 0; index < std::ssize(srcGroup); ++index) {
+            if (auto id = unbindId(descriptorOf(srcPage, index, srcOff))) {
+                bindId(*id, descriptorOf(dstPage, index, dstOff));
             }
-        });
+            attachObject(dstPage, index, dstOff);
+        }
+        markMoved(dstPage, dstOff);
         releaseEntity(sourceDescriptor);
-        relinkManaged(targetDescriptor);
     }
 
     void World::swapEntities(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor) {
-        auto& data = *worldData_;
-
         auto [dstPageId, dstOff] = DecomposeEntityDescriptor(targetDescriptor);
         auto [srcPageId, srcOff] = DecomposeEntityDescriptor(sourceDescriptor);
 
-        auto& dstPage = entityPageAt(dstPageId);
-        auto& srcPage = entityPageAt(srcPageId);
+        auto& dstPage = requireOwningPage(dstPageId);
+        auto& srcPage = requireOwningPage(srcPageId);
 
-        assertPagesCompatible(srcPage, dstPage);
+        assertPagesCompatible(pagesOf(srcPage), pagesOf(dstPage));
 
         if (not srcPage.isEntityPresent(srcOff) || not dstPage.isEntityPresent(dstOff)) {
             throw std::runtime_error("cannot swap with empty");
         }
 
-        const auto& interface = requireInterface(srcPage.entityTypeId);
-        if (not interface.swap) {
-            throw std::runtime_error("entity type '" + interface.name + "' is not swappable");
+        for (const auto& page: pagesOf(srcPage)) {
+            if (not page.isStored()) {
+                continue;
+            }
+            const auto& interface = requireInterface(page.objects().entityTypeId);
+            if (not interface.swap) {
+                throw std::runtime_error("entity type '" + interface.name + "' is not swappable");
+            }
         }
 
-        void* dst = dstPage.entityPtr(dstOff);
-        void* src = srcPage.entityPtr(srcOff);
+        for (int index = 0; index <= srcPage.numComponentPages; ++index) {
+            // pages are looked up again after swapping, since handlers of the changes may create some
+            if (pagesOf(srcPage)[index].isStored()) {
+                const auto srcObjects = pagesOf(srcPage)[index].objects();
+                const auto dstObjects = pagesOf(dstPage)[index].objects();
+                requireInterface(srcObjects.entityTypeId).swap(dstObjects.at(dstOff), srcObjects.at(srcOff));
+            }
+            // swapping leaves Managed members alone, and each still holds the object at its own offset
+            if (const auto* srcManaged = std::get_if<detail::ManagedEntityPage>(&pagesOf(srcPage)[index])) {
+                const auto& dstManaged = std::get<detail::ManagedEntityPage>(pagesOf(dstPage)[index]);
+                std::swap(memberOf(dstManaged, dstOff).ref_, memberOf(*srcManaged, srcOff).ref_);
+            }
 
-        interface.swap(dst, src);
-        // swapping leaves Managed members alone
-        for (const auto& info: interface.managedComponents) {
-            detail::ManagedBase& a = *info.get(static_cast<std::byte*>(dst) + info.offset);
-            detail::ManagedBase& b = *info.get(static_cast<std::byte*>(src) + info.offset);
-            std::swap(a.object_, b.object_);
-            std::swap(a.ref_, b.ref_);
-        }
-        std::swap(dstPage.owners[dstOff], srcPage.owners[srcOff]);
-
-        forEachDescriptor(srcPage, srcOff, [&](int object, EntityDescriptor srcObject) {
-            const EntityDescriptor dstObject = descriptorOf(dstPage, dstOff, object);
+            const EntityDescriptor srcObject = descriptorOf(srcPage, index, srcOff);
+            const EntityDescriptor dstObject = descriptorOf(dstPage, index, dstOff);
             const auto srcId = unbindId(srcObject);
             const auto dstId = unbindId(dstObject);
             if (srcId) {
@@ -668,9 +700,7 @@ namespace lpg {
             if (dstId) {
                 bindId(*dstId, srcObject);
             }
-        });
-        relinkManaged(targetDescriptor);
-        relinkManaged(sourceDescriptor);
+        }
         // equal values are not reported as changes, but the containers may differ
         markMoved(dstPage, dstOff);
         markMoved(srcPage, srcOff);
@@ -680,63 +710,108 @@ namespace lpg {
         auto& data = *worldData_;
 
         const auto& interface = requireInterface(entityTypeId);
+        const GroupLayout layout(interface);
+        const auto numComponentPages = static_cast<int32_t>(layout.components.size());
 
-        // the page and its pseudo-pages take the first run of unused IDs which is long enough
-        const auto numPseudoPages = static_cast<int32_t>(interface.embeddedComponents.size());
+        // the group takes the first run of unused IDs which is long enough
         int32_t newPageId = 0;
-        for (int32_t id = 0; id < std::ssize(data.entityPages_) && id - newPageId <= numPseudoPages; ++id) {
-            if (not std::holds_alternative<std::monostate>(data.entityPages_[id])) {
-                newPageId = id + 1;
+        for (int32_t id = 0; id < std::ssize(data.entityPages_) && id - newPageId <= numComponentPages;) {
+            if (const auto* page = data.entityPages_[id].owning()) {
+                // IDs which are not in use inside of a group stay reserved for it
+                id += page->numComponentPages + 1;
+                newPageId = id;
+            } else {
+                ++id;
             }
         }
-        while (std::ssize(data.entityPages_) <= newPageId + numPseudoPages) {
+        while (std::ssize(data.entityPages_) <= newPageId + numComponentPages) {
             data.entityPages_.emplace_back();
         }
 
-        auto align = std::align_val_t(interface.entityAlign);
+        auto align = std::align_val_t(layout.storageAlign);
         std::unique_ptr<std::byte, detail::AlignedDeleter> storage {
-            static_cast<std::byte*>(
-                ::operator new(static_cast<size_t>(interface.entitySize) * detail::EntityPageSize, align)),
+            static_cast<std::byte*>(::operator new(layout.storageSize, align)),
             detail::AlignedDeleter{align}
         };
 
-        auto& page = *data.entityPages_[newPageId].emplace<std::unique_ptr<detail::EntityPage>>(
-            std::make_unique<detail::EntityPage>(
-                entityTypeId, newPageId, numPseudoPages, std::move(storage), interface.entitySize));
-        data.pagesByAddress_[page.objects] = &page;
-
-        const int changeId = detail::GetMessageTypeId<ValueChangedMessage>();
-        page.sites.reserve(interface.observables.size());
-        for (const auto& info: interface.observables) {
-            detail::PageSite site;
-            site.changed = &World::onObservableChanged;
-            site.world = this;
-            site.page = &page;
-            site.ownerTypeId = info.ownerTypeId == -1 ? entityTypeId : info.ownerTypeId;
-            site.ownerOffset = info.ownerOffset;
-            site.isTransformPart = info.isTransformPart;
-            const auto* owner = EntityRegistry::instance().findInterface(site.ownerTypeId);
-            site.handlesChange = owner && owner->sendMessage.contains(changeId);
-            page.sites.push_back(site);
-        }
+        std::byte* const start = storage.get();
+        auto& group = *data.entityPages_[newPageId].emplace<std::unique_ptr<detail::OwningEntityPage>>(
+            std::make_unique<detail::OwningEntityPage>(detail::OwningEntityPage{
+                .objects = {start, interface.entitySize, entityTypeId},
+                .transform = interface.transform,
+                .pageId = newPageId,
+                .numComponentPages = numComponentPages,
+                .storage = std::move(storage),
+            }));
+        data.groupsByAddress_[start] = &group;
+        addSites(group, group.objects);
 
         auto& typeStorage = data.types_[entityTypeId];
         typeStorage.pages.push_back(newPageId);
         typeStorage.freePages.insert(newPageId);
-        for (int32_t index = 1; index <= numPseudoPages; ++index) {
-            const auto& compInfo = interface.embeddedComponents[index - 1];
-            data.entityPages_[newPageId + index].emplace<detail::PseudoPage>(detail::PseudoPage {
-                {compInfo.entityTypeId, page.objects + compInfo.offset, page.stride},
-                &page,
-                index,
-                compInfo.size
-            });
-            data.types_[compInfo.entityTypeId].pages.push_back(newPageId + index);
+        for (int32_t pageId = newPageId + 1; const auto& component: layout.components) {
+            const detail::ObjectArray objects {start + component.start, component.stride, component.entityTypeId};
+            if (component.embedded) {
+                data.entityPages_[pageId].emplace<detail::EmbeddedEntityPage>(detail::EmbeddedEntityPage{
+                    .objects = objects,
+                    .transform = component.transform,
+                    .owner = &group,
+                    .parent = component.parent,
+                    .objectSize = component.embedded->size,
+                });
+            } else {
+                data.entityPages_[pageId].emplace<detail::ManagedEntityPage>(detail::ManagedEntityPage{
+                    .objects = objects,
+                    .transform = component.transform,
+                    .owner = &group,
+                    .parent = component.parent,
+                    .memberOffset = component.memberOffset,
+                    .getMember = component.managed->get,
+                    .firstSite = static_cast<int32_t>(group.sites.size()),
+                });
+                addSites(group, objects);
+            }
+            data.types_[component.entityTypeId].pages.push_back(pageId);
+            ++pageId;
         }
-        // TODO register managed components
-        // TODO create pages for managed components
 
         return newPageId;
+    }
+
+    void World::addSites(detail::OwningEntityPage& group, const detail::ObjectArray& objects) {
+        const int changeId = detail::GetMessageTypeId<ValueChangedMessage>();
+        for (const auto& info: requireInterface(objects.entityTypeId).observables) {
+            const int32_t receiverType = info.ownerTypeId == -1 ? objects.entityTypeId : info.ownerTypeId;
+            const auto* receiver = EntityRegistry::instance().findInterface(receiverType);
+
+            detail::PageSite site;
+            site.changed = &World::onObservableChanged;
+            site.world = this;
+            site.page = &group;
+            site.receivers = {objects.first + info.ownerOffset, objects.stride, receiverType};
+            site.isTransformPart = info.isTransformPart;
+            site.handlesChange = receiver && receiver->sendMessage.contains(changeId);
+            group.sites.push_back(site);
+        }
+    }
+
+    void World::freePages(size_t beginPageId, size_t endPageId) {
+        auto& data = *worldData_;
+        for (size_t pageId = beginPageId; pageId < endPageId; ++pageId) {
+            auto& page = data.entityPages_[pageId];
+            if (page.isInUse()) {
+                std::erase(data.types_[page.objects().entityTypeId].pages, pageId);
+                page.emplace<std::monostate>();
+            }
+        }
+    }
+
+    void World::freeGroup(detail::OwningEntityPage& group) {
+        auto& data = *worldData_;
+        std::erase(data.movedPages, &group);
+        data.groupsByAddress_.erase(group.objects.first);
+        data.types_[group.objects.entityTypeId].freePages.erase(group.pageId);
+        freePages(group.pageId, group.pageId + group.numComponentPages + 1);
     }
 
     int32_t World::getFreePageId(int entityTypeId) {
@@ -752,7 +827,7 @@ namespace lpg {
         requireInterface(entityTypeId);
 
         auto pageId = getFreePageId(entityTypeId);
-        auto& page = entityPageAt(pageId);
+        auto& page = *worldData_->entityPages_[pageId].owning();
         auto reserveResult = page.reserveEntity();
         if (not reserveResult) {
             throw std::runtime_error("getFreePage() returned non-free page (this should never happen)");
@@ -762,17 +837,22 @@ namespace lpg {
         }
         return detail::ReserveEntityResult{
             .entity = reserveResult->entity,
-            .descriptor = static_cast<EntityDescriptor>(page.pageId * detail::EntityPageSize + reserveResult->offset)
+            .descriptor = descriptorOf(page, 0, reserveResult->offset)
         };
     }
 
     void World::releaseEntity(EntityDescriptor descriptor) {
         auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        auto& page = entityPageAt(pageId);
-        retireIds(page, offset);
-        page.releaseEntity(offset);
-        page.owners[offset] = detail::NoOwner;
-        worldData_->types_[page.entityTypeId].freePages.insert(page.pageId);
+        auto& page = *worldData_->entityPages_[pageId].owning();
+        for (int index = 0; index <= page.numComponentPages; ++index) {
+            retireId(descriptorOf(page, index, static_cast<int>(offset)));
+        }
+        page.releaseEntity(static_cast<int>(offset));
+        if (page.acceptsEntities) {
+            worldData_->types_[page.objects.entityTypeId].freePages.insert(page.pageId);
+        } else if (page.isEmpty()) {
+            freeGroup(page);
+        }
     }
 
     bool World::despawnEntity(AnyRef ref) {
@@ -782,9 +862,7 @@ namespace lpg {
         if (not descriptor) {
             return false;
         }
-        auto* page = findEntityPage(*descriptor);
-        if (not page || page->owners[*descriptor % detail::EntityPageSize] != detail::NoOwner
-                || not data.pendingDespawns.insert(*descriptor).second) {
+        if (not findEntity(*descriptor) || not data.pendingDespawns.insert(*descriptor).second) {
             return false;
         }
         data.despawnQueue.push_back(*descriptor);
@@ -804,23 +882,24 @@ namespace lpg {
             const EntityDescriptor descriptor = data.despawnQueue.front();
             data.despawnQueue.pop_front();
 
-            auto* page = findEntityPage(descriptor);
+            auto* page = findEntity(descriptor);
             // entities of a type being purged have already been sent PreKill
-            if (not page || page->entityTypeId == data.purgingType) {
+            if (not page || page->objects.entityTypeId == data.purgingType) {
                 data.pendingDespawns.erase(descriptor);
                 continue;
             }
 
+            const auto offset = static_cast<int>(descriptor % detail::EntityPageSize);
             try {
-                if (auto send = requireInterface(page->entityTypeId).sendPreKill) {
-                    send(*this, page->entityPtr(descriptor % detail::EntityPageSize));
+                if (auto send = requireInterface(page->objects.entityTypeId).sendPreKill) {
+                    send(*this, page->objects.at(offset));
                 }
             } catch (...) {
                 data.pendingDespawns.erase(descriptor);
                 throw;
             }
 
-            destroyHierarchy(descriptor);
+            destroyEntity(*page, offset);
             data.pendingDespawns.erase(descriptor);
         }
     }
@@ -842,14 +921,15 @@ namespace lpg {
                 detail::DispatchScope scope(data);
                 const auto pages = typeStorage.pages;
                 for (int pageId: pages) {
-                    auto* page = entityPageIf(pageId);
+                    const auto& page = data.entityPages_[pageId];
                     // embedded components are not sent PreKill, their entities live on
-                    if (not page || not interface.sendPreKill) {
+                    if (not page.isStored() || not interface.sendPreKill) {
                         continue;
                     }
-                    for (auto [beg, end]: page->getActiveRanges()) {
+                    const auto objects = page.objects(); // handlers may add pages
+                    for (auto [beg, end]: page.owner().getActiveRanges()) {
                         for (int i = beg; i < end; i++) {
-                            interface.sendPreKill(*this, page->entityPtr(i));
+                            interface.sendPreKill(*this, objects.at(i));
                         }
                     }
                 }
@@ -863,34 +943,60 @@ namespace lpg {
 
         const auto pages = typeStorage.pages;
         for (int pageId: pages) {
-            auto* entityPage = entityPageIf(pageId);
-            if (not entityPage) {
-                // the pseudo-page lasts as long as its parent
-                for (auto [beg, end]: entityPageOf(pageId).getActiveRanges()) {
+            const auto& page = data.entityPages_[pageId];
+            if (auto* group = page.owning()) {
+                destroyEntities(*group);
+                // unless it went along with its last entity
+                if (data.entityPages_[pageId].owning()) {
+                    freeGroup(*group);
+                }
+            } else if (std::holds_alternative<detail::ManagedEntityPage>(page)) {
+                purgeManagedPage(pageId);
+            } else if (page.isInUse()) {
+                // embedded components last as long as what contains them
+                for (auto [beg, end]: page.owner().getActiveRanges()) {
                     for (int i = beg; i < end; i++) {
                         retireId(static_cast<EntityDescriptor>(pageId * detail::EntityPageSize + i));
                     }
                 }
-                continue;
             }
-            auto& page = *entityPage;
-            for (auto [beg, end]: page.getActiveRanges()) {
-                for (int i = beg; i < end; i++) {
-                    const auto descriptor = static_cast<EntityDescriptor>(pageId * detail::EntityPageSize + i);
-                    removeFromOwner(descriptor);
-                    destroyHierarchy(descriptor);
-                }
-            }
-            std::erase(data.movedPages, &page);
-            data.pagesByAddress_.erase(page.objects);
-            for (int id = pageId + page.numPseudoPages; id > pageId; --id) {
-                std::erase(data.types_[std::get<detail::PseudoPage>(data.entityPages_[id]).entityTypeId].pages, id);
-                data.entityPages_[id].emplace<std::monostate>();
-            }
-            data.entityPages_[pageId].emplace<std::monostate>();
-            std::erase(typeStorage.pages, pageId);
         }
         typeStorage.freePages.clear();
+    }
+
+    void World::purgeManagedPage(size_t pageId) {
+        auto& data = *worldData_;
+        const auto page = std::get<detail::ManagedEntityPage>(data.entityPages_[pageId]);
+        auto& group = *page.owner;
+
+        // its own components are next to it, up to the first page which belongs to something before it
+        const int beginIndex = static_cast<int>(pageId) - group.pageId;
+        int endIndex = beginIndex + 1;
+        for (const auto pages = pagesOf(group); endIndex < std::ssize(pages); ++endIndex) {
+            if (pages[endIndex].isInUse() && pages[endIndex].parent() < beginIndex) {
+                break;
+            }
+        }
+
+        for (auto [beg, end]: group.getActiveRanges()) {
+            for (int i = beg; i < end; i++) {
+                detail::ManagedBase& member = memberOf(page, i);
+                member.object_ = nullptr;
+                member.ref_ = {};
+                destroyObjects(group, i, beginIndex, endIndex);
+                for (int index = beginIndex; index < endIndex; ++index) {
+                    retireId(descriptorOf(group, index, i));
+                }
+            }
+        }
+        freePages(group.pageId + beginIndex, group.pageId + endIndex);
+
+        // new entities need all of their components
+        group.acceptsEntities = false;
+        data.types_[group.objects.entityTypeId].freePages.erase(group.pageId);
+        if (group.isEmpty()) {
+            freeGroup(group);
+        }
     }
 
     bool World::isDispatching() const {
@@ -906,18 +1012,17 @@ namespace lpg {
         }
 
         for (auto pageId: typeIt->second.pages) {
-            if (auto* page = entityPageIf(pageId)) {
-                for (auto [beg, end]: page->getActiveRanges()) {
-                    onEntity(userdata, page->entityPtr(beg), page->entityPtr(end));
+            const auto& page = data.entityPages_[pageId];
+            const auto& objects = page.objects();
+            const auto* embedded = std::get_if<detail::EmbeddedEntityPage>(&page);
+            for (auto [beg, end]: page.owner().getActiveRanges()) {
+                if (not embedded) {
+                    onEntity(userdata, objects.at(beg), objects.at(end));
+                    continue;
                 }
-                continue;
-            }
-            const auto& pseudoPage = std::get<detail::PseudoPage>(data.entityPages_[pageId]);
-            for (auto [beg, end]: pseudoPage.parent->getActiveRanges()) {
                 //TODO optimize this (use strided spans)
                 for (int i = beg; i != end; ++i) {
-                    void* object = pseudoPage.entityPtr(i);
-                    onEntity(userdata, object, static_cast<std::byte*>(object) + pseudoPage.objectSize);
+                    onEntity(userdata, objects.at(i), objects.at(i) + embedded->objectSize);
                 }
             }
         }
@@ -931,7 +1036,7 @@ namespace lpg {
             // everything which contains this type is to be put into the new grid
             if (auto typeIt = data.types_.find(entityTypeId); typeIt != data.types_.end()) {
                 for (int pageId: typeIt->second.pages) {
-                    auto& page = entityPageOf(pageId);
+                    auto& page = data.entityPages_[pageId].owner();
                     for (auto [beg, end]: page.getActiveRanges()) {
                         for (int i = beg; i < end; i++) {
                             markMoved(page, i);
@@ -942,10 +1047,10 @@ namespace lpg {
         }
 
         // bring the grids up to date
-        for (detail::EntityPage* page: data.movedPages) {
+        for (detail::OwningEntityPage* page: data.movedPages) {
             for (int word = 0; word < std::ssize(page->moved); ++word) {
                 for (uint64_t bits = page->moved[word]; bits != 0; bits &= bits - 1) {
-                    reindex(descriptorOf(*page, word * 64 + std::countr_zero(bits), RootObject));
+                    reindex(*page, word * 64 + std::countr_zero(bits));
                 }
             }
             page->moved = {};
@@ -958,22 +1063,26 @@ namespace lpg {
         });
     }
 
-    detail::ObjectView World::locate(int32_t entityTypeId, const void* address) const {
+    EntityDescriptor World::locate(int32_t entityTypeId, const void* address) const {
         const auto* target = static_cast<const std::byte*>(address);
-        const auto& pages = worldData_->pagesByAddress_;
-        auto it = pages.upper_bound(target);
-        if (it != pages.begin()) {
-            detail::EntityPage& page = *std::prev(it)->second;
-            const std::ptrdiff_t distance = target - page.objects;
-            const std::ptrdiff_t offset = distance / page.stride;
-            if (offset < detail::EntityPageSize && page.isEntityPresent(static_cast<int>(offset))) {
-                const auto& interface = requireInterface(page.entityTypeId);
-                auto* entity = static_cast<std::byte*>(page.entityPtr(static_cast<int>(offset)));
-                for (int object = RootObject; object < std::ssize(interface.embeddedComponents); ++object) {
-                    const int typeId = object == RootObject ? page.entityTypeId : interface.embeddedComponents[object].entityTypeId;
-                    if (typeId == entityTypeId && entity + offsetOf(interface, object) == target) {
-                        return {&interface, entity, object, &page, static_cast<int>(offset)};
-                    }
+        const auto& groups = worldData_->groupsByAddress_;
+        auto it = groups.upper_bound(target);
+        if (it != groups.begin()) {
+            const detail::OwningEntityPage& group = *std::prev(it)->second;
+            const auto pages = pagesOf(group);
+            for (int index = 0; index < std::ssize(pages); ++index) {
+                if (not pages[index].isInUse()) {
+                    continue;
+                }
+                const auto& objects = pages[index].objects();
+                if (objects.entityTypeId != entityTypeId || target < objects.first) {
+                    continue;
+                }
+                const std::ptrdiff_t distance = target - objects.first;
+                const std::ptrdiff_t offset = distance / objects.stride;
+                if (distance % objects.stride == 0 && offset < detail::EntityPageSize
+                        && group.isEntityPresent(static_cast<int>(offset))) {
+                    return descriptorOf(group, index, static_cast<int>(offset));
                 }
             }
         }
@@ -981,17 +1090,16 @@ namespace lpg {
     }
 
     alia::transform World::transformOfImpl(int entityTypeId, const void* entity) const {
-        const auto found = locate(entityTypeId, entity);
-        return worldTransformOf(descriptorOf(*found.page, found.offset, found.object));
+        return worldTransformOf(locate(entityTypeId, entity));
     }
 
     std::optional<alia::quatf> World::lookRotationImpl(int entityTypeId, const void* entity, alia::vec3f target) const {
-        const auto found = locate(entityTypeId, entity);
+        const EntityDescriptor descriptor = locate(entityTypeId, entity);
+        const auto& page = worldData_->entityPages_[descriptor / detail::EntityPageSize];
 
         // in the space of the parent, which the rotation is relative to
-        const auto parent = containerOf(descriptorOf(*found.page, found.offset, found.object));
-        alia::vec3f direction = worldTransformOf(parent).inverted().apply(target);
-        if (const int position = transformOffsetsOf(*found.interface, found.object).position; position >= 0) {
+        alia::vec3f direction = worldTransformOf(containerOf(descriptor)).inverted().apply(target);
+        if (const int position = page.transform().position; position >= 0) {
             direction -= reinterpret_cast<const Position*>(static_cast<const std::byte*>(entity) + position)->get();
         }
         if (direction == alia::vec3f{}) {
@@ -1007,52 +1115,50 @@ namespace lpg {
         return alia::quatf::from_axes(forward, left, forward.cross(left));
     }
 
-    void World::attachEntity(EntityDescriptor descriptor) {
-        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        auto& page = entityPageAt(pageId);
-        auto* entity = static_cast<std::byte*>(page.entityPtr(offset));
-        const auto& observables = requireInterface(page.entityTypeId).observables;
-
-        for (size_t i = 0; i < observables.size(); ++i) {
-            observables[i].get(entity + observables[i].offset)->site_ = &page.sites[i];
+    void World::attachObject(const detail::OwningEntityPage& group, int index, int offset) {
+        const auto& page = pagesOf(group)[index];
+        if (not page.isStored()) {
+            return;
         }
-        markMoved(page, offset);
+        const auto* managed = std::get_if<detail::ManagedEntityPage>(&page);
+        const detail::PageSite* site = group.sites.data() + (managed ? managed->firstSite : 0);
+        for (const auto& info: requireInterface(page.objects().entityTypeId).observables) {
+            info.get(page.objects().at(offset) + info.offset)->site_ = site++;
+        }
     }
 
-    void World::detachEntity(EntityDescriptor descriptor) {
-        auto& data = *worldData_;
-        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
-        auto& page = entityPageAt(pageId);
-        auto* entity = static_cast<std::byte*>(page.entityPtr(offset));
-        const auto& interface = requireInterface(page.entityTypeId);
-
-        for (const auto& info: interface.observables) {
-            info.get(entity + info.offset)->site_ = nullptr;
+    void World::detachObject(detail::OwningEntityPage& group, int index, int offset) {
+        const auto& page = pagesOf(group)[index];
+        if (not page.isInUse()) {
+            return;
         }
-        // not left to the next query, since the storage may be reused before then
-        for (int object = RootObject; object < std::ssize(interface.embeddedComponents); ++object) {
-            const int typeId = object == RootObject ? page.entityTypeId : interface.embeddedComponents[object].entityTypeId;
-            if (auto it = data.grids_.find(typeId); it != data.grids_.end()) {
-                it->second.erase(entity + offsetOf(interface, object));
+        std::byte* object = page.objects().at(offset);
+        if (page.isStored()) {
+            for (const auto& info: requireInterface(page.objects().entityTypeId).observables) {
+                info.get(object + info.offset)->site_ = nullptr;
             }
         }
-        page.moved[offset / 64] &= ~detail::EntityPage::bitOf(offset);
+        // not left to the next query, since the storage may be reused before then
+        if (auto it = worldData_->grids_.find(page.objects().entityTypeId); it != worldData_->grids_.end()) {
+            it->second.erase(object);
+        }
+        if (page.owning()) {
+            group.moved[offset / 64] &= ~detail::OwningEntityPage::bitOf(offset);
+        }
     }
 
     void World::onObservableChanged(const detail::ObservationSite& base, detail::ObservableBase& observable) {
         const auto& site = static_cast<const detail::PageSite&>(base);
         World& world = *site.world;
-        auto& page = *site.page;
-        const auto offset = static_cast<int>(
-            (reinterpret_cast<std::byte*>(&observable) - page.objects) / page.stride);
+        const int offset = site.receivers.offsetOf(&observable);
 
         if (site.isTransformPart) {
-            world.markMoved(page, offset);
+            world.markMoved(*site.page, offset);
         }
         // a component's type may have been unregistered on its own
-        if (site.handlesChange && EntityRegistry::instance().findInterface(site.ownerTypeId)) {
+        if (site.handlesChange && EntityRegistry::instance().findInterface(site.receivers.entityTypeId)) {
             ValueChangedMessage message {.observable = &observable};
-            world.sendMessageImpl(site.ownerTypeId, static_cast<std::byte*>(page.entityPtr(offset)) + site.ownerOffset,
+            world.sendMessageImpl(site.receivers.entityTypeId, site.receivers.at(offset),
                 detail::GetMessageTypeId<ValueChangedMessage>(), &message);
         }
     }
@@ -1130,13 +1236,8 @@ namespace lpg {
     }
 
     AnyRef World::postSpawnImpl(void* entity, int32_t entityTypeId, EntityDescriptor descriptor) {
-        attachEntity(descriptor);
-        try {
-            spawnManaged(descriptor);
-        } catch (...) {
-            destroyHierarchy(descriptor);
-            throw;
-        }
+        auto [pageId, offset] = DecomposeEntityDescriptor(descriptor);
+        constructComponents(*worldData_->entityPages_[pageId].owning(), static_cast<int>(offset));
 
         // taken before the handlers run, which may despawn the entity
         const AnyRef ref = refOf(descriptor);
@@ -1151,20 +1252,16 @@ namespace lpg {
     }
 
     AnyRef World::refToImpl(int entityTypeId, const void* entity) {
-        const auto found = locate(entityTypeId, entity);
-        return refOf(descriptorOf(*found.page, found.offset, found.object));
+        return refOf(locate(entityTypeId, entity));
     }
 
     void* World::resolveImpl(int entityTypeId, AnyRef ref) const {
-        const auto descriptor = resolve(ref);
-        if (not descriptor) {
+        const auto& ids = worldData_->ids_;
+        if (ref.id >= ids.size()) {
             return nullptr;
         }
-        auto* page = findPage(*descriptor);
-        if (not page || page->entityTypeId != entityTypeId) {
-            return nullptr;
-        }
-        return page->entityPtr(static_cast<int>(*descriptor % detail::EntityPageSize));
+        const detail::IdSlot& slot = ids[ref.id];
+        return slot.version == ref.version && slot.entityTypeId == entityTypeId ? slot.object : nullptr;
     }
 
 } // lpg

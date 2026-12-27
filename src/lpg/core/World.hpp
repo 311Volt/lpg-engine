@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -28,9 +29,10 @@ namespace lpg {
         };
 
         struct WorldData;
-        struct Page;
-        struct EntityPage;
-        struct ObjectView;
+        struct ObjectArray;
+        struct OwningEntityPage;
+        struct ManagedEntityPage;
+        class EntityPage;
     }
 
 
@@ -39,12 +41,12 @@ namespace lpg {
      * Despawning while messages are being dispatched takes effect once the outermost dispatch returns.
      * Entities spawned during a broadcast do not receive it.
      *
-     * A Managed component is an object like any other, in the pages of its own type, with a link to its owner.
-     * The owner and all its components are constructed before any of them is sent PostSpawnMessage; this and
+     * An entity and all its components are constructed before any of them is sent PostSpawnMessage; this and
      * PreKillMessage go to each component before what contains it.
      *
-     * Every entity and embedded component has a descriptor: the ID of its page times the page size, plus its
-     * offset in the page. Each component embedded in a page of entities has a pseudo-page for this.
+     * Every entity and component has a descriptor: the ID of its page times the page size, plus its offset in
+     * the page. Each component of a page of entities has a page of its own, embedded or Managed, in which it is
+     * at the offset of its entity.
      * A Ref goes through an ID, which stays the same if the object is moved to another descriptor.
      *
      * Queries by radius use a grid of world positions per type, which is built at the first such query of that
@@ -198,9 +200,10 @@ namespace lpg {
         [[nodiscard]] alia::transform transformOfImpl(int entityTypeId, const void* entity) const;
         [[nodiscard]] std::optional<alia::quatf> lookRotationImpl(int entityTypeId, const void* entity, alia::vec3f target) const;
 
-        /* Connect and disconnect the Observables of an entity and its components. */
-        void attachEntity(EntityDescriptor descriptor);
-        void detachEntity(EntityDescriptor descriptor);
+        /* Connect and disconnect the Observables of one object. Those of embedded components are done along with
+         * what contains them. Detaching also removes the object from the grids. */
+        void attachObject(const detail::OwningEntityPage& group, int index, int offset);
+        void detachObject(detail::OwningEntityPage& group, int index, int offset);
         static void onObservableChanged(const detail::ObservationSite& site, detail::ObservableBase& observable);
 
         bool sendMessageImpl(int entTypeId, void* entity, int msgTypeId, const void* msg);
@@ -216,26 +219,30 @@ namespace lpg {
         void purgeEntityType(int32_t entityTypeId);
         void releaseEntity(EntityDescriptor descriptor);
 
+        /* These move an entity together with all its components. */
         void relocateEntity(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor);
         void swapEntities(EntityDescriptor targetDescriptor, EntityDescriptor sourceDescriptor);
+        /* Including those of the components. */
         int32_t createNewPage(int entityTypeId);
+        /* For the Observables of a new page of the group. */
+        void addSites(detail::OwningEntityPage& group, const detail::ObjectArray& objects);
+        /* Of components, or of a whole group. Their objects must have been destroyed. */
+        void freePages(size_t beginPageId, size_t endPageId);
+        void freeGroup(detail::OwningEntityPage& group);
         int32_t getFreePageId(int entityTypeId);
         detail::ReserveEntityResult reserveEntity(int32_t entityTypeId);
 
-        /* The ID of a page is what these take. entityPageAt throws if it is not that of an EntityPage,
-         * entityPageIf returns null then, and entityPageOf finds the EntityPage holding the objects of any page
-         * which is in use. */
-        [[nodiscard]] detail::EntityPage& entityPageAt(size_t pageId) const;
-        [[nodiscard]] detail::EntityPage* entityPageIf(size_t pageId) const;
-        [[nodiscard]] detail::EntityPage& entityPageOf(size_t pageId) const;
-        /* Null if there is no live entity or component at this descriptor. */
-        [[nodiscard]] detail::Page* findPage(EntityDescriptor descriptor) const;
-        /* As above, but null for embedded components as well. */
-        [[nodiscard]] detail::EntityPage* findEntityPage(EntityDescriptor descriptor) const;
-        /* The descriptor must be of a live object. */
-        [[nodiscard]] detail::ObjectView viewOf(EntityDescriptor descriptor) const;
+        /* A page of entities and those of their components, by index in the group. Not valid after another page is
+         * created. */
+        [[nodiscard]] std::span<detail::EntityPage> pagesOf(const detail::OwningEntityPage& group) const;
+        /* Throws if the page is that of a component. */
+        [[nodiscard]] detail::OwningEntityPage& requireOwningPage(size_t pageId) const;
+        /* The page of a live entity. Null if there is none at this descriptor, or if it is a component. */
+        [[nodiscard]] detail::OwningEntityPage* findEntity(EntityDescriptor descriptor) const;
+        /* The member which holds the component at this offset. */
+        [[nodiscard]] detail::ManagedBase& memberOf(const detail::ManagedEntityPage& page, int offset) const;
         /* The type tells a component apart from whatever contains it at the same address. */
-        [[nodiscard]] detail::ObjectView locate(int32_t entityTypeId, const void* address) const;
+        [[nodiscard]] EntityDescriptor locate(int32_t entityTypeId, const void* address) const;
 
         void bindId(EntityID id, EntityDescriptor descriptor);
         std::optional<EntityID> unbindId(EntityDescriptor descriptor);
@@ -244,29 +251,26 @@ namespace lpg {
         [[nodiscard]] std::optional<EntityDescriptor> resolve(AnyRef ref) const;
         /* Invalidates the refs to this descriptor. */
         void retireId(EntityDescriptor descriptor);
-        /* Those of an entity and its embedded components. */
-        void retireIds(const detail::EntityPage& page, int offset);
 
-        /* Creates the Managed components of an entity, and theirs. */
-        void spawnManaged(EntityDescriptor descriptor);
-        /* The Managed component which a member of the entity at this descriptor holds, if any. */
-        [[nodiscard]] std::optional<EntityDescriptor> managedBy(EntityDescriptor descriptor, const ManagedInfo& member) const;
-        /* Destroys an entity and its Managed components, without sending messages. */
-        void destroyHierarchy(EntityDescriptor descriptor);
-        /* Empties the member which holds this entity, if it is a Managed component. */
-        void removeFromOwner(EntityDescriptor descriptor);
-        /* Restores the links with the owner and the Managed components of an entity which was moved here. */
-        void relinkManaged(EntityDescriptor descriptor);
+        /* Creates the Managed components of an entity which has just been constructed, and theirs. */
+        void constructComponents(detail::OwningEntityPage& group, int offset);
+        /* Destroys the objects at this offset in the pages from beginIndex up to endIndex, which must include all
+         * components of each. Neither this nor the ones below send messages. */
+        void destroyObjects(detail::OwningEntityPage& group, int offset, int beginIndex, int endIndex);
+        void destroyEntity(detail::OwningEntityPage& group, int offset);
+        void destroyEntities(detail::OwningEntityPage& group);
+        /* Destroys the components and their own ones, and empties the members which held them. */
+        void purgeManagedPage(size_t pageId);
 
-        /* Of what contains this object: the entity or component it is embedded in, or its owner. */
+        /* Of the entity or component which has this one as a member, embedded or Managed. */
         [[nodiscard]] std::optional<EntityDescriptor> containerOf(EntityDescriptor descriptor) const;
         [[nodiscard]] alia::vec3f worldPositionOf(EntityDescriptor descriptor) const;
         /* Identity for nothing. */
         [[nodiscard]] alia::transform worldTransformOf(std::optional<EntityDescriptor> descriptor) const;
 
-        void markMoved(detail::EntityPage& page, int offset);
-        /* Updates the grids for an entity, its components and theirs. */
-        void reindex(EntityDescriptor descriptor);
+        void markMoved(detail::OwningEntityPage& page, int offset);
+        /* Updates the grids for an entity and all its components. */
+        void reindex(const detail::OwningEntityPage& group, int offset);
 
         std::unique_ptr<detail::WorldData> worldData_;
     };

@@ -93,7 +93,7 @@ auto nearby = world.query<Drone>(lpg::withinRadius(point, 25.0f));
 ```
 
 A component can also be a `lpg::Managed<Engine> engine;` member. It behaves like an embedded one, but is stored
-with the other `Engine`s instead of inside its owner, and is reached through `->`.
+in an array of `Engine`s beside its owners instead of inside them, and is reached through `->`.
 
 These members are observable values: `lpg::Observable<T>` is a data member which tells the `World` when its value
 changes, and the entity or component which has it receives a `ValueChangedMessage`. Queries by radius use world
