@@ -3,6 +3,7 @@ file(GLOB_RECURSE LPG_ENGINE_DEMO_SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 
 add_executable(lpg_engine_demo ${LPG_ENGINE_DEMO_SOURCES})
 target_link_libraries(lpg_engine_demo lpg_engine)
+lpg_generate_reflection(lpg_engine_demo BASE_DIR src HEADERS "src/entities/*.hpp")
 
 # alia records the MinGW runtime DLLs in its own directory scope, but the function
 # which copies them reads the variable from the caller's.

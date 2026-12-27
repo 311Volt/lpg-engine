@@ -17,6 +17,7 @@ namespace lpg {
      * The parts of a transform. An entity or component has any of them, as the data members called
      * `position`, `rotation` and `scale`; a missing one is the identity. They are relative to the parent,
      * which for an embedded component is whatever contains it. Scale applies first, then rotation, then position.
+     * The position can also be a plain vector, see the Unobserved attribute.
      *
      * They are classes rather than aliases, to tell them apart from other Observables of the same types.
      */
@@ -66,6 +67,7 @@ namespace lpg {
             int32_t position = -1;
             int32_t rotation = -1;
             int32_t scale = -1;
+            bool unobservedPosition = false; // the position is a plain alia::vec3f, not a Position
 
             /* From the local space of the object at this address to the space of its parent. */
             [[nodiscard]] alia::vec3f apply(const std::byte* object, alia::vec3f point) const {
@@ -76,7 +78,7 @@ namespace lpg {
                     point = part<Rotation>(object, rotation).apply(point);
                 }
                 if (position >= 0) {
-                    point += part<Position>(object, position);
+                    point += positionOf(object);
                 }
                 return point;
             }
@@ -91,9 +93,16 @@ namespace lpg {
                     result.then_rotate(part<Rotation>(object, rotation));
                 }
                 if (position >= 0) {
-                    result.then_translate(part<Position>(object, position));
+                    result.then_translate(positionOf(object));
                 }
                 return result;
+            }
+
+            /* Only for objects which have a position. */
+            [[nodiscard]] const alia::vec3f& positionOf(const std::byte* object) const {
+                return unobservedPosition
+                    ? *reinterpret_cast<const alia::vec3f*>(object + position)
+                    : part<Position>(object, position);
             }
 
         private:

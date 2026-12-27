@@ -93,12 +93,27 @@ alia::transform toWorld = world.transformOf(drone);
 auto nearby = world.query<Drone>(lpg::withinRadius(point, 25.0f));
 ```
 
+A position which changes all the time and is never searched for, such as that of a particle, can opt out of being
+observable. It is still part of the transform, but there is no `ValueChangedMessage` and no query by radius for it:
+
+```cpp
+LPG_ATTR() = lpg::Unobserved{};
+alia::vec3f position;
+```
+
 A component can also be a `lpg::Managed<Engine> engine;` member. It behaves like an embedded one, but is stored
 in an array of `Engine`s beside its owners instead of inside them, and is reached through `->`.
 
 These members are observable values: `lpg::Observable<T>` is a data member which tells the `World` when its value
 changes, and the entity or component which has it receives a `ValueChangedMessage`. Queries by radius use world
 positions, kept in a spatial index.
+
+`world.query<T>` returns refs. `world.queryView<T>` takes the same arguments and returns a range over the objects
+themselves, which is cheaper, but only usable until one of them is despawned:
+
+```cpp
+for (Drone& drone: world.queryView<Drone>(lpg::withinRadius(point, 25.0f))) { /* ... */ }
+```
 
 ## Ticking and systems
 

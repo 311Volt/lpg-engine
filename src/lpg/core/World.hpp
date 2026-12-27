@@ -20,6 +20,7 @@
 #include "entity.hpp"
 #include "message.hpp"
 #include "Transform.hpp"
+#include "../util/SpanList.hpp"
 
 namespace lpg {
 
@@ -168,6 +169,51 @@ namespace lpg {
             return refsToMatching(found, predicates...);
         }
 
+        /*
+         * As query, but a range over the objects themselves, without making refs: for using right away. Once any
+         * of them has been despawned, the range must not be used any more. Those spawned later are not in it.
+         */
+        template<typename TEntity, typename... TPredicates>
+            requires (not std::same_as<std::remove_cvref_t<TPredicates>, WithinRadius> && ...)
+        [[nodiscard]] SpanList<TEntity> queryView(TPredicates&&... predicates) {
+            int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
+            SpanList<TEntity> result;
+            auto addRun = [&](std::byte* first, size_t count, size_t stride) {
+                if constexpr(sizeof...(predicates) == 0) {
+                    result.append(reinterpret_cast<TEntity*>(first), count, stride);
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        auto* entity = reinterpret_cast<TEntity*>(first + i * stride);
+                        if ((predicates(*entity) && ...)) {
+                            result.append(entity, 1, stride);
+                        }
+                    }
+                }
+            };
+            forEachRunImpl(entTypeId, &addRun, [](void* userdata, std::byte* first, size_t count, size_t stride) {
+                (*static_cast<decltype(addRun)*>(userdata))(first, count, stride);
+            });
+            return result;
+        }
+
+        /* As above, limited to an area like query. */
+        template<typename TEntity>
+        [[nodiscard]] SpanList<TEntity> queryView(const WithinRadius& area, auto&&... predicates) {
+            static_assert(detail::Positioned<TEntity>, "Queries by radius need a member `lpg::Position position`");
+            int32_t entTypeId = detail::GetEntityTypeId<TEntity>();
+            SpanList<TEntity> result;
+            auto add = [&](void* object, size_t stride) {
+                auto* entity = static_cast<TEntity*>(object);
+                if ((predicates(*entity) && ...)) {
+                    result.append(entity, 1, stride);
+                }
+            };
+            forEachStridedWithinImpl(entTypeId, area, &add, [](void* userdata, void* entity, size_t stride) {
+                (*static_cast<decltype(add)*>(userdata))(entity, stride);
+            });
+            return result;
+        }
+
         template<typename TEntity, typename TMessage>
         void sendMessage(TEntity& entity, const TMessage& msg) {
             int entTypeId = detail::GetEntityTypeId<TEntity>();
@@ -246,6 +292,13 @@ namespace lpg {
         void forEachEntityImpl(int entityTypeId, void* userdata, void (*onEntity)(void* userdata, void* entBegin, void* entEnd));
 
         void forEachEntityWithinImpl(int entityTypeId, const WithinRadius& area, void* userdata, void (*onEntity)(void* userdata, void* entity));
+
+        /* Each run of live objects of this type, within one page. */
+        void forEachRunImpl(int entityTypeId, void* userdata,
+            void (*onRun)(void* userdata, std::byte* first, size_t count, size_t stride)) const;
+        /* As forEachEntityWithinImpl, also telling how far apart the objects of the entity's page are. */
+        void forEachStridedWithinImpl(int entityTypeId, const WithinRadius& area, void* userdata,
+            void (*onEntity)(void* userdata, void* entity, size_t stride));
 
         [[nodiscard]] alia::transform transformOfImpl(int entityTypeId, const void* entity) const;
         [[nodiscard]] std::optional<alia::quatf> lookRotationImpl(int entityTypeId, const void* entity, alia::vec3f target) const;

@@ -65,6 +65,14 @@ namespace lpg {
         struct IsComponent {};
         struct DoNotSerialize {};
 
+        /*
+         * For a data member called `position`, which is then a plain alia::vec3f instead of an lpg::Position.
+         * It is still part of the transform, but changing it costs nothing and tells no one: there is no
+         * ValueChangedMessage, and no queries by radius for the type. Nothing contained in the object may have
+         * an lpg::Position, whose indexed world position would go stale when this one changes.
+         */
+        struct Unobserved {};
+
         struct MinValue {double val;};
         struct MaxValue {double val;};
         struct HelpText {std::string_view text;};

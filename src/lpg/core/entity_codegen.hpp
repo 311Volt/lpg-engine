@@ -30,6 +30,31 @@ namespace lpg {
         return (Default); \
     }()
 
+        template<typename T>
+        inline constexpr bool IsManagedComponent = std::derived_from<T, ManagedBase>;
+
+        template<typename TObject, int N>
+        inline constexpr bool IsEmbeddedComponent = not IsManagedComponent<refl::member_type<N, TObject>>
+            && (refl::has_member_attr<IsComponent, N, TObject>()
+                || requires{typename refl::member_type<N, TObject>::IsEntity;});
+
+        /* Whether any component of TObject, at any depth, has an lpg::Position. */
+        template<typename TObject>
+        constexpr bool ContainsObservedPosition() {
+            bool result = false;
+            refl::for_each_decl<TObject>([&](auto I) {
+                using FieldType = refl::member_type<I, TObject>;
+
+                if constexpr(IsManagedComponent<FieldType>) {
+                    using ComponentType = typename FieldType::EntityType;
+                    result = result || Positioned<ComponentType> || ContainsObservedPosition<ComponentType>();
+                } else if constexpr(IsEmbeddedComponent<TObject, I>) {
+                    result = result || Positioned<FieldType> || ContainsObservedPosition<FieldType>();
+                }
+            });
+            return result;
+        }
+
         /* Also enforces that the parts of a transform are where the offsets say they are. */
         template<typename TObject>
         TransformOffsets GetTransformOffsets() {
@@ -37,14 +62,27 @@ namespace lpg {
             refl::for_each_decl<TObject>([&](auto I) {
                 using FieldType = refl::member_type<I, TObject>;
                 constexpr std::string_view name = refl::member_name<I, TObject>();
-                static_assert(std::is_same_v<FieldType, Position> == (name == "position"),
-                    "The data member called `position` must be an lpg::Position, and no other member may be one");
+                constexpr bool unobserved = refl::has_member_attr<Unobserved, I, TObject>();
+                if constexpr(unobserved) {
+                    static_assert(refl::member_name<I, TObject>() == "position"
+                        && std::is_same_v<FieldType, alia::vec3f>,
+                        "lpg::Unobserved is only for an alia::vec3f member called `position`");
+                    static_assert(not ContainsObservedPosition<TObject>(),
+                        "Components of an object with an unobserved position may not have an lpg::Position");
+                } else {
+                    static_assert(std::is_same_v<FieldType, Position> == (name == "position"),
+                        "The data member called `position` must be an lpg::Position, unless it is "
+                        "lpg::Unobserved, and no other member may be one");
+                }
                 static_assert(std::is_same_v<FieldType, Rotation> == (name == "rotation"),
                     "The data member called `rotation` must be an lpg::Rotation, and no other member may be one");
                 static_assert(std::is_same_v<FieldType, Scale> == (name == "scale"),
                     "The data member called `scale` must be an lpg::Scale, and no other member may be one");
 
-                if constexpr(std::is_same_v<FieldType, Position>) {
+                if constexpr(unobserved) {
+                    result.position = refl::member_offset<I, TObject>();
+                    result.unobservedPosition = true;
+                } else if constexpr(std::is_same_v<FieldType, Position>) {
                     result.position = refl::member_offset<I, TObject>();
                 } else if constexpr(std::is_same_v<FieldType, Rotation>) {
                     result.rotation = refl::member_offset<I, TObject>();
@@ -54,14 +92,6 @@ namespace lpg {
             });
             return result;
         }
-
-        template<typename T>
-        inline constexpr bool IsManagedComponent = std::derived_from<T, ManagedBase>;
-
-        template<typename TObject, int N>
-        inline constexpr bool IsEmbeddedComponent = not IsManagedComponent<refl::member_type<N, TObject>>
-            && (refl::has_member_attr<IsComponent, N, TObject>()
-                || requires{typename refl::member_type<N, TObject>::IsEntity;});
 
         /* Appends the embedded components of TObject, each followed by its own, and the Managed members of all
          * of them. */

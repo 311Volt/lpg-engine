@@ -161,12 +161,6 @@ namespace lpg {
         }
     }
 
-    template<Entity TEntity>
-    struct EntityQueryResult {
-        std::vector<std::span<TEntity>> results;
-    };
-
-
     /* Refers to an entity or embedded component of a World, see World::at. It resolves until that is destroyed;
      * a default-constructed one never does. */
     struct AnyRef {

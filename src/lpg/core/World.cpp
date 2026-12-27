@@ -583,7 +583,8 @@ namespace lpg {
         const auto pages = pagesOf(group);
         for (int index = 0; index < std::ssize(pages); ++index) {
             const auto& page = pages[index];
-            if (not page.isInUse() || page.transform().position < 0) {
+            const auto& transform = page.isInUse() ? page.transform() : detail::TransformOffsets{};
+            if (transform.position < 0 || transform.unobservedPosition) {
                 continue;
             }
             if (auto it = worldData_->grids_.find(page.objects().entityTypeId); it != worldData_->grids_.end()) {
@@ -1124,6 +1125,48 @@ namespace lpg {
         });
     }
 
+    void World::forEachRunImpl(int entityTypeId, void* userdata,
+        void (*onRun)(void* userdata, std::byte* first, size_t count, size_t stride)) const
+    {
+        const auto& data = *worldData_;
+
+        auto typeIt = data.types_.find(entityTypeId);
+        if (typeIt == data.types_.end()) {
+            return;
+        }
+
+        for (auto pageId: typeIt->second.pages) {
+            const auto& page = data.entityPages_[pageId];
+            const auto& objects = page.objects();
+            for (auto [beg, end]: page.owner().getActiveRanges()) {
+                onRun(userdata, objects.at(beg), static_cast<size_t>(end - beg), objects.stride);
+            }
+        }
+    }
+
+    void World::forEachStridedWithinImpl(int entityTypeId, const WithinRadius& area, void* userdata,
+        void (*onEntity)(void* userdata, void* entity, size_t stride))
+    {
+        struct Env {
+            std::map<const void*, size_t> strides; // by the first object of each page
+            void* userdata;
+            void (*onEntity)(void* userdata, void* entity, size_t stride);
+        } env {.userdata = userdata, .onEntity = onEntity};
+
+        if (auto typeIt = worldData_->types_.find(entityTypeId); typeIt != worldData_->types_.end()) {
+            for (auto pageId: typeIt->second.pages) {
+                const auto& objects = worldData_->entityPages_[pageId].objects();
+                env.strides.emplace(objects.first, objects.stride);
+            }
+        }
+
+        forEachEntityWithinImpl(entityTypeId, area, &env, [](void* vpEnv, void* entity) {
+            const Env& env = *static_cast<Env*>(vpEnv);
+            const size_t stride = std::prev(env.strides.upper_bound(entity))->second;
+            env.onEntity(env.userdata, entity, stride);
+        });
+    }
+
     EntityDescriptor World::locate(int32_t entityTypeId, const void* address) const {
         const auto* target = static_cast<const std::byte*>(address);
         const auto& groups = worldData_->groupsByAddress_;
@@ -1160,8 +1203,8 @@ namespace lpg {
 
         // in the space of the parent, which the rotation is relative to
         alia::vec3f direction = worldTransformOf(containerOf(descriptor)).inverted().apply(target);
-        if (const int position = page.transform().position; position >= 0) {
-            direction -= reinterpret_cast<const Position*>(static_cast<const std::byte*>(entity) + position)->get();
+        if (page.transform().position >= 0) {
+            direction -= page.transform().positionOf(static_cast<const std::byte*>(entity));
         }
         if (direction == alia::vec3f{}) {
             return std::nullopt;

@@ -34,6 +34,10 @@ namespace lpg {
             return numElements_;
         }
 
+        size_t stride() const {
+            return stride_;
+        }
+
         template<typename T>
         auto interpretAs() const;
 
@@ -100,8 +104,15 @@ namespace lpg {
         iterator end() {
             return {.sspan_ = this, .index_ = size()};
         }
-        size_t size() {
+        size_t size() const {
             return underlying_.numElements();
+        }
+        size_t stride() const {
+            return underlying_.stride();
+        }
+        /* of the first element */
+        std::byte* data() const {
+            return const_cast<std::byte*>(underlying_.nth_element(0));
         }
 
     private:

@@ -1,4 +1,4 @@
-// This demo will slowly move from plain alia to lpg-engine as core engine features get implemented.
+// The game runs on lpg-engine; rendering is still plain alia, until the engine has rendering of its own.
 
 #include <alia/core/timing.hpp>
 #include <alia/events/event_queue.hpp>
@@ -12,6 +12,10 @@
 #include <alia/os/terminate.hpp>
 #include <alia/os/window.hpp>
 
+#include <lpg/core/World.hpp>
+
+#include <lpg_generated/lpg_engine_demo.types.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -24,62 +28,6 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
-
-
-class PerlinNoiseGenerator
-{
-public:
-	PerlinNoiseGenerator(uint32_t seed = 0x12345678): seed(seed) {}
-
-	float operator()(alia::vec2f pos, int octaves = 1)
-	{
-		octaves = std::max(1, octaves);
-		float sum = 0, max = 0;
-		for(int i=0; i<octaves; i++) {
-			double coeff = 1.0 / (1 << i);
-			max += coeff;
-			sum += baseOctave(pos * (1<<i)) * coeff;
-		}
-		return sum / max;
-	}
-
-	float baseOctave(alia::vec2f pos)
-	{
-		// https://en.wikipedia.org/wiki/Perlin_noise
-		alia::vec2f floorPos(std::floor(pos.x), std::floor(pos.y));
-		auto interp = pos - floorPos;
-
-		float n[4];
-		for(int i=0; i<4; i++) {
-			alia::vec2f ipos = floorPos + alia::vec2f(!!(i&1), !!(i&2));
-			alia::vec2f gradient = randomGradient(alia::vec2i(ipos));
-			alia::vec2f offset = pos - ipos;
-			n[i] = gradient.x * offset.x + gradient.y * offset.y;
-		}
-
-		float ix0 = interpolate(n[0], n[1], interp.x);
-		float ix1 = interpolate(n[2], n[3], interp.x);
-		
-		return std::clamp(interpolate(ix0, ix1, interp.y), -1.0f, 1.0f) * 0.5 + 0.5;
-	}
-private:
-	uint32_t seed = 0x12345678;
-
-	static float interpolate(float a, float b, float weight) 
-	{
-		weight = std::clamp(weight, 0.0f, 1.0f);
-		return (b - a) * (3.0 - weight * 2.0) * weight * weight + a;
-	}
-
-	alia::vec2f randomGradient(alia::vec2i pos)
-	{
-		uint32_t a = pos.x * 89733 + pos.y * 2879327 + 0xB16B00B5;
-		a = a<<13 | a>>19;
-		a ^= seed;
-		a *= 0xD398A93F;
-		return alia::vec2f(std::cos(a), std::sin(a));
-	}
-};
 
 
 struct Vertex
@@ -98,6 +46,21 @@ struct Vertex
 };
 
 
+/* Without texture coordinates, so it is drawn in its color alone. */
+struct ColorVertex
+{
+	alia::vec3f position;
+	alia::color color;
+
+	static constexpr auto elements() {
+		return std::array<alia::vertex_element, 2>{{
+			{alia::vertex_attr::position, alia::vertex_storage::float_3, offsetof(ColorVertex, position)},
+			{alia::vertex_attr::color_attr, alia::vertex_storage::float_4, offsetof(ColorVertex, color)},
+		}};
+	}
+};
+
+
 struct Mesh 
 {
 	std::vector<Vertex> vertices;
@@ -105,37 +68,8 @@ struct Mesh
 };
 
 
-struct Camera {
-	alia::vec3f pos;
-	alia::vec2d rot;
-	constexpr static alia::vec3f Up {0,0,-1};
-
-	alia::vec3f forward() 
-	{
-		return alia::vec3f(
-			std::cos(rot.x) * std::cos(rot.y),
-			std::cos(rot.x) * std::sin(rot.y),
-			std::sin(-rot.x)
-		).normalized();
-	}
-	
-	void rotate(alia::vec2d delta) 
-	{
-		rot += delta;
-		rot.x = std::clamp(rot.x, -1.5706, 1.5706);
-		rot.y = std::fmod(rot.y, std::numbers::pi * 2.0);
-	}
-
-	alia::vec3f right() 
-	{
-		return forward().cross(Up).normalized();
-	}
-
-	alia::transform transform() 
-	{
-		return alia::transform::look_at(pos, pos+forward(), Up);
-	}
-};
+// the world's up is +z; this points down to mirror the view, which the projection then flips back
+constexpr alia::vec3f ViewUp {0, 0, -1};
 
 struct Skybox {
 	alia::texture texture;
@@ -196,25 +130,46 @@ struct Skybox {
 
 
 
-Mesh CreateTerrain(int sx, int sy, float height, alia::vec2i textureSize)
+Mesh CreateTerrainMesh(const demo::Terrain& terrain, alia::vec2i textureSize)
 {
 	Mesh result;
-	PerlinNoiseGenerator perlin;
-	for(int y=0; y<sy; y++) {
-		for(int x=0; x<sx; x++) {
+	const int size = terrain.size;
+	for(int y=0; y<size; y++) {
+		for(int x=0; x<size; x++) {
 			alia::vec2f pos(x, y);
-			float vh = height*perlin(pos*0.01, 8);
+			float vh = terrain.vertexHeight(x, y);
 			alia::vec2f uv(pos.x * 15.0f / textureSize.x, pos.y * 15.0f / textureSize.y);
-			result.vertices.push_back({{pos.x, pos.y, vh}, alia::color::gray(vh/height), uv});
-			if(x < sx-1 && y < sy-1) {
-				for(auto offset: {0, 1, sx, 1, sx+1, sx}) {
-					result.indices.push_back(y*sx+x+offset);
+			result.vertices.push_back({{pos.x, pos.y, vh}, alia::color::gray(vh/terrain.maxHeight), uv});
+			if(x < size-1 && y < size-1) {
+				// Terrain::heightAt follows this triangulation
+				for(auto offset: {0, 1, size, 1, size+1, size}) {
+					result.indices.push_back(y*size+x+offset);
 				}
 			}
 		}
 	}
 
 	return result;
+}
+
+
+/* One triangle per particle, facing the camera. */
+void CollectParticleTriangles(lpg::World& world, alia::vec3f lookDirection, std::vector<ColorVertex>& result)
+{
+	constexpr float Size = 0.08f;
+	const alia::vec3f right = lookDirection.cross(ViewUp).normalized() * Size;
+	const alia::vec3f up = lookDirection.cross(right).normalized() * Size;
+	const alia::color yellow = alia::pure_yellow;
+
+	const auto particles = world.queryView<demo::Particle>();
+	result.clear();
+	result.reserve(particles.size() * 3);
+	for(const demo::Particle& particle: particles) {
+		const alia::vec3f center = particle.position;
+		result.push_back({center + up, yellow});
+		result.push_back({center - up * 0.5f - right * 0.866f, yellow});
+		result.push_back({center - up * 0.5f + right * 0.866f, yellow});
+	}
 }
 
 
@@ -226,7 +181,7 @@ int main()
 	alia::gfx_device device = alia::gfx_device::create();
 	auto swapchain = device.create_swapchain({
 		.target = window,
-		.vsync = alia::vsync_mode::suggest,
+		.vsync = alia::vsync_mode::disable,
 		.framebuffer = {
 			.depth_bits = {32},
 			.float_depth = {true}
@@ -236,13 +191,22 @@ int main()
 	alia::texture rockTexture(device, alia::load_image("data/rock.jpg"));
 	Skybox skybox(alia::texture(device, alia::load_image("data/nightsky.jpg")));
 
-	// 128x128 is within reach of 16-bit indices, which all hardware supports
-	Mesh terrain = CreateTerrain(128, 128, 96, rockTexture.size());
+	lpg::TypeRegistrar types;
+	lpg::generated::register_lpg_engine_demo(types);
+	lpg::World world;
+
+	const auto terrainRef = world.spawnEntity<demo::Terrain>();
+	const demo::Terrain& ground = *world.at(terrainRef);
+
+	const auto playerRef = world.spawnEntity<demo::Player>();
+	demo::Player& player = *world.at(playerRef);
+	player.terrain = terrainRef;
+	player.position = alia::vec3f(30, 30, ground.heightAt(30, 30));
+
+	Mesh terrain = CreateTerrainMesh(ground, rockTexture.size());
+	std::vector<ColorVertex> particleVertices;
 	alia::vertex_buffer<Vertex> terrainVB(device, std::span<const Vertex>(terrain.vertices));
 	alia::index_buffer<uint16_t> terrainIB(device, std::span<const uint16_t>(terrain.indices));
-
-	Camera camera;
-	camera.pos = {30, 30, 100};
 
 	alia::ttf_font font = alia::load_ttf_font("data/roboto.ttf", 16);
 	alia::hardware_glyph_buffer glyphs(device, font);
@@ -268,18 +232,28 @@ int main()
 				if(key->key == alia::key::escape)
 					running = false;
 			} else if(const auto* mouse = event.get_if<alia::mouse_relative_event>()) {
-				//rotate the camera when we move the mouse
-				camera.rotate({mouse->delta.y * 0.002, mouse->delta.x * 0.002});
+				//turn the player when we move the mouse
+				world.sendMessage(player, demo::Look{
+					.pitch = float(mouse->delta.y * 0.002),
+					.yaw = float(mouse->delta.x * 0.002)
+				});
 			}
 		}
 
 		//handle keyboard input
-		float movDelta = clock.tick().delta * 30.0f;
 		auto keyb = alia::get_keyboard_state();
-		if(keyb[alia::key::W]) camera.pos += camera.forward() * movDelta;
-		if(keyb[alia::key::S]) camera.pos -= camera.forward() * movDelta;
-		if(keyb[alia::key::A]) camera.pos -= camera.right() * movDelta;
-		if(keyb[alia::key::D]) camera.pos += camera.right() * movDelta;
+		world.sendMessage(player, demo::PlayerInput{
+			.forward = float(keyb[alia::key::W]) - float(keyb[alia::key::S]),
+			.strafe = float(keyb[alia::key::D]) - float(keyb[alia::key::A]),
+			.jump = keyb[alia::key::space],
+			.fire = keyb[alia::key::F]
+		});
+
+		world.tick(clock.tick().delta);
+
+		const alia::vec3f eye = player.eyePosition();
+		const alia::vec3f look = player.lookDirection();
+		CollectParticleTriangles(world, look, particleVertices);
 
 		auto frame = swapchain.begin_frame();
 
@@ -289,28 +263,32 @@ int main()
 			auto scene = frame.save_state();
 			auto size = frame.target_size();
 			float aspect = size.y > 0 ? float(size.x) / size.y : 1.0f;
-			// Camera::Up points down the z axis, so the projection flips y
+			// ViewUp points down the z axis, so the projection flips y
 			// to put +z at the top of the screen
 			frame.set_projection(
 				device.perspective_vfov(78, aspect, 0.01f, 10000)
 				* alia::transform::scale(alia::vec3f(1, -1, 1)));
 
 			//render the skybox
-			frame.set_view(alia::transform::look_at({0,0,0}, camera.forward(), Camera::Up));
+			frame.set_view(alia::transform::look_at({0,0,0}, look, ViewUp));
 			skybox.render(frame);
 
 			//render the terrain
 			frame.set_depth(alia::depth_test_write);
-			frame.set_view(camera.transform());
+			frame.set_view(alia::transform::look_at(eye, eye + look, ViewUp));
 			frame.set_texture(0, rockTexture, alia::linear_wrap);
 			frame.draw_indexed(terrainVB, terrainIB);
+
+			//render the particles
+			frame.draw<ColorVertex>(particleVertices);
 		}
 
 		//render the HUD
 		alia::draw_text({
 			.target = frame,
 			.glyphs = glyphs,
-			.text = std::format("{:.0f} fps", displayedFPS),
+			.text = std::format("{:.0f} fps, {} particles - WASD: walk, space: jump, F: spray",
+				displayedFPS, particleVertices.size() / 3),
 			.texture_slot = 0,
 			.position = {15, 15}
 		});
