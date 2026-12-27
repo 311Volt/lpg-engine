@@ -1,4 +1,5 @@
-lpg_engine_dependency_options(ASSIMP ON)
+# off until the engine loads models
+lpg_engine_dependency_options(ASSIMP OFF)
 lpg_engine_dependency_static_option(ASSIMP OFF)
 if(LPG_ENGINE_DEP_ASSIMP_ENABLE)
   set(ASSIMP_BUILD_TESTS OFF CACHE BOOL "Disable Assimp's tests" FORCE)

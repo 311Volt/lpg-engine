@@ -1,6 +1,5 @@
 #include <iostream>
 
-#include <assimp/Importer.hpp>
 #include <btBulletDynamicsCommon.h>
 #include <lpg/lpg.hpp>
 #include <lpg/example_config.gen.hpp>
@@ -12,7 +11,6 @@
 void say_hello(){
 
     btDefaultCollisionConfiguration btConf;
-    Assimp::Importer importer;
 
     printf("Hello, from lpg_engine!\n");
 

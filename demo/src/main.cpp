@@ -46,24 +46,37 @@ struct Vertex
 };
 
 
-/* Without texture coordinates, so it is drawn in its color alone. */
-struct ColorVertex
+/* Drawn white, or in the color of the texture. */
+struct TexturedVertex
 {
 	alia::vec3f position;
-	alia::color color;
+	alia::vec2f uv;
 
 	static constexpr auto elements() {
 		return std::array<alia::vertex_element, 2>{{
-			{alia::vertex_attr::position, alia::vertex_storage::float_3, offsetof(ColorVertex, position)},
-			{alia::vertex_attr::color_attr, alia::vertex_storage::float_4, offsetof(ColorVertex, color)},
+			{alia::vertex_attr::position, alia::vertex_storage::float_3, offsetof(TexturedVertex, position)},
+			{alia::vertex_attr::tex_coord, alia::vertex_storage::float_2, offsetof(TexturedVertex, uv)},
 		}};
 	}
 };
 
 
-struct Mesh 
+struct PositionVertex
 {
-	std::vector<Vertex> vertices;
+	alia::vec3f position;
+
+	static constexpr auto elements() {
+		return std::array<alia::vertex_element, 1>{{
+			{alia::vertex_attr::position, alia::vertex_storage::float_3, offsetof(PositionVertex, position)},
+		}};
+	}
+};
+
+
+template<typename TVertex>
+struct Mesh
+{
+	std::vector<TVertex> vertices;
 	std::vector<uint16_t> indices;
 };
 
@@ -73,7 +86,7 @@ constexpr alia::vec3f ViewUp {0, 0, -1};
 
 struct Skybox {
 	alia::texture texture;
-	Mesh skyboxMesh;
+	Mesh<TexturedVertex> skyboxMesh;
 
 	Skybox(alia::texture&& texture)
 		: texture(std::move(texture))
@@ -81,7 +94,7 @@ struct Skybox {
 		skyboxMesh = createSkyboxMesh();
 	}
 
-	static Mesh createSkyboxMesh()
+	static Mesh<TexturedVertex> createSkyboxMesh()
 	{
 		static constexpr alia::vec3f positions[] = {
 			{-1, -1, -1}, {-1, 1, -1}, {1, 1, -1}, {1, -1, -1}, // low part, clockwise
@@ -110,11 +123,11 @@ struct Skybox {
 			return alia::vec2f(cell.x / 4.0f, cell.y / 3.0f);
 		};
 
-		Mesh result;
+		Mesh<TexturedVertex> result;
 		for(unsigned i=0; i<std::size(wallUV); i++)
-			result.vertices.push_back({positions[(i%5)%4 + 4*(i/5)], alia::white, cellToUV(wallUV[i])});
+			result.vertices.push_back({positions[(i%5)%4 + 4*(i/5)], cellToUV(wallUV[i])});
 		for(unsigned i=0; i<std::size(floorCeilingUV); i++)
-			result.vertices.push_back({positions[i], alia::white, cellToUV(floorCeilingUV[i])});
+			result.vertices.push_back({positions[i], cellToUV(floorCeilingUV[i])});
 		for(auto i: wallIndices) result.indices.push_back(i);
 		for(auto i: floorCeilingIndices) result.indices.push_back(i + std::size(wallUV));
 
@@ -124,15 +137,15 @@ struct Skybox {
 	void render(alia::frame& frame) 
 	{
 		frame.set_texture(0, texture, alia::linear_clamp);
-		frame.draw_indexed<Vertex>(skyboxMesh.vertices, skyboxMesh.indices);
+		frame.draw_indexed<TexturedVertex>(skyboxMesh.vertices, skyboxMesh.indices);
 	}
 };
 
 
 
-Mesh CreateTerrainMesh(const demo::Terrain& terrain, alia::vec2i textureSize)
+Mesh<Vertex> CreateTerrainMesh(const demo::Terrain& terrain, alia::vec2i textureSize)
 {
-	Mesh result;
+	Mesh<Vertex> result;
 	const int size = terrain.size;
 	for(int y=0; y<size; y++) {
 		for(int x=0; x<size; x++) {
@@ -154,21 +167,20 @@ Mesh CreateTerrainMesh(const demo::Terrain& terrain, alia::vec2i textureSize)
 
 
 /* One triangle per particle, facing the camera. */
-void CollectParticleTriangles(lpg::World& world, alia::vec3f lookDirection, std::vector<ColorVertex>& result)
+void CollectParticleTriangles(lpg::World& world, alia::vec3f lookDirection, std::vector<PositionVertex>& result)
 {
 	constexpr float Size = 0.08f;
 	const alia::vec3f right = lookDirection.cross(ViewUp).normalized() * Size;
 	const alia::vec3f up = lookDirection.cross(right).normalized() * Size;
-	const alia::color yellow = alia::pure_yellow;
 
 	const auto particles = world.queryView<demo::Particle>();
 	result.clear();
 	result.reserve(particles.size() * 3);
 	for(const demo::Particle& particle: particles) {
 		const alia::vec3f center = particle.position;
-		result.push_back({center + up, yellow});
-		result.push_back({center - up * 0.5f - right * 0.866f, yellow});
-		result.push_back({center - up * 0.5f + right * 0.866f, yellow});
+		result.push_back({center + up});
+		result.push_back({center - up * 0.5f - right * 0.866f});
+		result.push_back({center - up * 0.5f + right * 0.866f});
 	}
 }
 
@@ -203,8 +215,8 @@ int main()
 	player.terrain = terrainRef;
 	player.position = alia::vec3f(30, 30, ground.heightAt(30, 30));
 
-	Mesh terrain = CreateTerrainMesh(ground, rockTexture.size());
-	std::vector<ColorVertex> particleVertices;
+	Mesh<Vertex> terrain = CreateTerrainMesh(ground, rockTexture.size());
+	std::vector<PositionVertex> particleVertices;
 	alia::vertex_buffer<Vertex> terrainVB(device, std::span<const Vertex>(terrain.vertices));
 	alia::index_buffer<uint16_t> terrainIB(device, std::span<const uint16_t>(terrain.indices));
 
@@ -280,7 +292,7 @@ int main()
 			frame.draw_indexed(terrainVB, terrainIB);
 
 			//render the particles
-			frame.draw<ColorVertex>(particleVertices);
+			frame.draw<PositionVertex>(particleVertices);
 		}
 
 		//render the HUD

@@ -35,7 +35,7 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32)
 endif()
 target_include_directories(lpg_engine PUBLIC "src")
 
-foreach(dependency ALIA ASSIMP BULLET3 MPH)
+foreach(dependency ALIA BULLET3 MPH)
     if(NOT LPG_ENGINE_DEP_${dependency}_ENABLE)
         message(FATAL_ERROR "LPG Engine requires ${dependency}; set LPG_ENGINE_DEP_${dependency}_ENABLE=ON")
     endif()
@@ -47,7 +47,6 @@ target_link_libraries(lpg_engine
             lpg_engine_dep_bullet3
             lpg_engine_dep_mph
         PRIVATE
-            assimp::assimp
             ${CMAKE_DL_LIBS}
 )
 

@@ -13,8 +13,8 @@ Each dependency exposes `LPG_ENGINE_DEP_<NAME>_*` options, where `<NAME>` is one
 of `ALIA`, `ASSIMP`, `BULLET3`, or `MPH`:
 
 - **`LPG_ENGINE_DEP_<NAME>_ENABLE`** — Controls whether the dependency is added
-  to the build. The engine requires all of them, so disabling one is a configure
-  error.
+  to the build. The engine requires all of them except Assimp, which it does not
+  use yet and which is off by default, so disabling one is a configure error.
 - **`LPG_ENGINE_DEP_<NAME>_BUILD_TYPE`** (default: `inherit`) — Sets the
   subproject-scoped `CMAKE_BUILD_TYPE` when given a named CMake build type
   (`Debug`, `Release`, `RelWithDebInfo`, or `MinSizeRel`). The CMake generator

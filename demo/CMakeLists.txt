@@ -9,7 +9,7 @@ lpg_generate_reflection(lpg_engine_demo BASE_DIR src HEADERS "src/entities/*.hpp
 # which copies them reads the variable from the caller's.
 get_directory_property(alia_mingw_runtime_dlls
     DIRECTORY "${PROJECT_SOURCE_DIR}/deps/alia" DEFINITION alia_mingw_runtime_dlls)
-alia_add_runtime_dll_target(lpg_engine_demo_runtime_files lpg_engine alia freetype assimp)
+alia_add_runtime_dll_target(lpg_engine_demo_runtime_files lpg_engine alia freetype)
 add_dependencies(lpg_engine_demo lpg_engine_demo_runtime_files)
 
 set(demo_data_destination "${CMAKE_CURRENT_BINARY_DIR}")
