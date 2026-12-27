@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <deque>
 #include <format>
 #include <map>
@@ -267,6 +268,12 @@ namespace lpg {
             std::set<int> freePages;
         };
 
+        struct RegisteredSystem {
+            std::string name;
+            std::optional<SysFreq> frequency; // none for once per tick
+            std::move_only_function<void(World&, double)> exec;
+        };
+
         struct WorldData {
             std::vector<EntityPage> entityPages_; // indexed by page ID
             std::map<int32_t, TypeStorage> types_;
@@ -288,6 +295,10 @@ namespace lpg {
             std::unordered_set<EntityDescriptor> pendingDespawns;
             std::optional<int32_t> purgingType;
 
+            std::deque<RegisteredSystem> systems; // a deque, since running systems may register others
+            SystemCounters counters;
+            double pendingSteps = 0; // of the master frequency
+            bool ticking = false;
         };
 
         struct DispatchScope {
@@ -851,6 +862,57 @@ namespace lpg {
             worldData_->types_[page.objects.entityTypeId].freePages.insert(page.pageId);
         } else if (page.isEmpty()) {
             freeGroup(page);
+        }
+    }
+
+    void World::addSystem(const std::string& name, std::optional<SysFreq> frequency,
+        std::move_only_function<void(World&, double)> exec)
+    {
+        auto& systems = worldData_->systems;
+        if (std::ranges::contains(systems, name, &detail::RegisteredSystem::name)) {
+            throw std::runtime_error(std::format("A system called '{}' is already registered", name));
+        }
+        systems.push_back({name, frequency, std::move(exec)});
+    }
+
+    void World::tick(double deltaTime) {
+        auto& data = *worldData_;
+        if (not std::isfinite(deltaTime) || deltaTime < 0) {
+            throw std::invalid_argument("deltaTime must be finite and not negative");
+        }
+        if (data.ticking || isDispatching()) {
+            throw std::logic_error("World::tick cannot be called from a system or a message handler");
+        }
+
+        data.ticking = true;
+        struct Reset {
+            bool& flag;
+            ~Reset() { flag = false; }
+        } reset {data.ticking};
+
+        data.pendingSteps += std::min(deltaTime, MaxCatchUpSeconds) * MasterSystemFrequency;
+        // the tolerance keeps rounding errors from putting a step off to the next tick
+        while (data.pendingSteps >= 1.0 - 1e-6) {
+            data.pendingSteps -= 1.0;
+            const SysFreqSet due = data.counters.tick();
+
+            [&]<size_t... I>(std::index_sequence<I...>) {
+                ((due.test(I) ? broadcastMessage(FixedUpdateMessage<static_cast<SysFreq>(I)>{}) : void()), ...);
+            }(std::make_index_sequence<std::to_underlying(SysFreq::MAX)>{});
+            for (size_t i = 0; i < data.systems.size(); ++i) {
+                auto& system = data.systems[i];
+                if (system.frequency && due.test(std::to_underlying(*system.frequency))) {
+                    system.exec(*this, SysFreqToPeriod(*system.frequency));
+                }
+            }
+        }
+
+        broadcastMessage(UpdateMessage{.deltaTime = deltaTime});
+        for (size_t i = 0; i < data.systems.size(); ++i) {
+            auto& system = data.systems[i];
+            if (not system.frequency) {
+                system.exec(*this, deltaTime);
+            }
         }
     }
 

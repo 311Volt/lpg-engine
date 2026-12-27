@@ -4,6 +4,8 @@
 
 #include <lpg/core/message.gen.hpp>
 
+#include <utility>
+
 namespace lpg {
 
     MessageRegistry& MessageRegistry::instance() {
@@ -15,7 +17,9 @@ namespace lpg {
         registerMessageType<PostSpawnMessage>();
         registerMessageType<PreKillMessage>();
         registerMessageType<UpdateMessage>();
-        registerMessageType<FixedUpdateMessage>();
+        [this]<size_t... I>(std::index_sequence<I...>) {
+            (registerMessageType<FixedUpdateMessage<static_cast<SysFreq>(I)>>(), ...);
+        }(std::make_index_sequence<std::to_underlying(SysFreq::MAX)>{});
         registerMessageType<ValueChangedMessage>();
         registerMessageType<TestMessage>();
     }

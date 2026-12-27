@@ -14,6 +14,7 @@
 #include "entity.hpp"
 #include "NameTable.hpp"
 #include "Observable.hpp"
+#include "SysCounter.hpp"
 
 namespace lpg {
 
@@ -76,8 +77,13 @@ namespace lpg {
         double deltaTime;
     };
 
+    /* Each frequency is a message type of its own, so handlers choose their rate by the one they take. */
+    template<SysFreq Frequency>
     struct LPG_MESSAGE FixedUpdateMessage {
-        double deltaTime;
+        /* The time between two of these. */
+        static constexpr double fixedDeltaTime() {
+            return SysFreqToPeriod(Frequency);
+        }
     };
 
     /* Sent to the object which has an Observable data member that changed. */

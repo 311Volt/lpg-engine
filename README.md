@@ -67,7 +67,8 @@ clangd needs the `compile_commands.json` of a build which has generated its file
 
 Limits: annotated types must be named and declared in a header which compiles on its own, with public members. Class
 templates, bit-fields, reference members, anonymous unions, and base classes with data members or handlers are
-rejected.
+rejected. The exception is `LPG_MESSAGE` templates with integral or enum parameters; their specializations are not
+registered by the generated function, but with `TypeRegistrar::registerMessage`.
 
 ## Transforms and observable values
 
@@ -98,6 +99,24 @@ in an array of `Engine`s beside its owners instead of inside them, and is reache
 These members are observable values: `lpg::Observable<T>` is a data member which tells the `World` when its value
 changes, and the entity or component which has it receives a `ValueChangedMessage`. Queries by radius use world
 positions, kept in a spatial index.
+
+## Ticking and systems
+
+`World::tick(deltaTime)` is called once per frame. Entities and components with a `msg(const lpg::UpdateMessage&)`
+receive it once per call. Those with a `msg(lpg::FixedUpdateMessage<lpg::SysFreq::Div0005_72Hz>)` receive it at
+that fixed rate, and its `fixedDeltaTime()` is the time between two of them.
+
+A system is any object with `exec(lpg::World&, double deltaTime)` or `exec(double deltaTime)`. It runs once per
+`tick`, or at one of the frequencies of `lpg::SysFreq`, which are fractions of 360 Hz.
+
+```cpp
+world.registerSystem("physics", lpg::SysFreq::Div0003_120Hz, Physics{});
+Renderer& renderer = world.registerSystem("render", Renderer{});
+
+while (running) {
+    world.tick(clock.tick().delta);
+}
+```
 
 ## Goals
 

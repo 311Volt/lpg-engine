@@ -6,6 +6,7 @@
 #define LPG_ENGINE_WORLD_HPP
 
 #include <concepts>
+#include <functional>
 #include <stdint.h>
 #include <memory>
 #include <optional>
@@ -35,6 +36,13 @@ namespace lpg {
         class EntityPage;
     }
 
+    class World;
+
+    /* What World::registerSystem takes: exec(World&, double deltaTime) or exec(double deltaTime). */
+    template<typename T>
+    concept System = requires(T& system, World& world, double deltaTime) { system.exec(world, deltaTime); }
+        || requires(T& system, double deltaTime) { system.exec(deltaTime); };
+
 
     /*
      * Entity and message types are registered process-wide (see Plugin.hpp); a World only holds instances.
@@ -51,9 +59,17 @@ namespace lpg {
      *
      * Queries by radius use a grid of world positions per type, which is built at the first such query of that
      * type. Changes of transforms are only recorded, and applied to the grids by the next query by radius.
+     *
+     * Time passes through tick, which advances SystemCounters at MasterSystemFrequency. Of each of those steps,
+     * first the FixedUpdateMessage of every due frequency is broadcast, fastest first, then the systems which are
+     * due run, in the order of registration. After the last step UpdateMessage is broadcast, then the systems
+     * without a frequency run.
      */
     class LPG_API World {
     public:
+
+        /* More time than this is not caught up with by one tick, so that slow steps cannot pile up. */
+        static constexpr double MaxCatchUpSeconds = 0.25;
 
         /* The spatial cell size is best close to the radius of typical queries. */
         explicit World(float spatialCellSize = 16.0f);
@@ -64,10 +80,26 @@ namespace lpg {
         World& operator=(const World&) = delete;
         World& operator=(const World&&) = delete;
 
+        /* The World takes the system over and returns it where it is kept, until the World is destroyed. It runs
+         * once per tick, with the deltaTime of the tick. Throws if the name is taken. A system registered while
+         * others are running joins them. The code of a system must stay loaded as long as the World. */
         template<typename TSystem>
-        void registerSystem(const std::string& name, TSystem&& system) {
-            //TODO
+            requires System<std::remove_cvref_t<TSystem>>
+        std::remove_cvref_t<TSystem>& registerSystem(const std::string& name, TSystem&& system) {
+            return emplaceSystem(name, std::nullopt, std::forward<TSystem>(system));
         }
+
+        /* As above, but it runs at this frequency, with its period as deltaTime. */
+        template<typename TSystem>
+            requires System<std::remove_cvref_t<TSystem>>
+        std::remove_cvref_t<TSystem>& registerSystem(const std::string& name, SysFreq frequency, TSystem&& system) {
+            return emplaceSystem(name, frequency, std::forward<TSystem>(system));
+        }
+
+        /* Advances the World by this much time, see above. Time short of a whole step is kept for the next call.
+         * UpdateMessage gets deltaTime as given, even if it is over MaxCatchUpSeconds. Throws if deltaTime is
+         * negative or not finite, or if called from a system or a message handler. */
+        void tick(double deltaTime);
 
         template<typename TEntity>
         Ref<TEntity> spawnEntity(auto&&... args) {
@@ -179,6 +211,24 @@ namespace lpg {
 
     private:
         friend class EntityRegistry;
+
+        template<typename TSystem>
+        auto& emplaceSystem(const std::string& name, std::optional<SysFreq> frequency, TSystem&& system) {
+            using Stored = std::remove_cvref_t<TSystem>;
+            auto owned = std::make_unique<Stored>(std::forward<TSystem>(system));
+            Stored& result = *owned;
+            addSystem(name, frequency, [owned = std::move(owned)](World& world, double deltaTime) {
+                if constexpr(requires{owned->exec(world, deltaTime);}) {
+                    owned->exec(world, deltaTime);
+                } else {
+                    owned->exec(deltaTime);
+                }
+            });
+            return result;
+        }
+
+        void addSystem(const std::string& name, std::optional<SysFreq> frequency,
+            std::move_only_function<void(World&, double)> exec);
 
         template<typename TEntity>
         std::vector<Ref<TEntity>> refsToMatching(std::vector<TEntity*>& found, auto&&... predicates) {

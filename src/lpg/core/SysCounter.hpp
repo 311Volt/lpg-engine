@@ -48,6 +48,11 @@ namespace lpg {
     static_assert(SysFreqToDivision(SysFreq::Div0029_12Hz41) == 29);
     static_assert(SysFreqToDivision(SysFreq::Div8201_22sec78) == 8201);
 
+    /* In seconds. */
+    inline constexpr double SysFreqToPeriod(SysFreq freq) {
+        return SysFreqToDivision(freq) / MasterSystemFrequency;
+    }
+
     /* One bit per SysFreq, indexed by its underlying value. */
     using SysFreqSet = std::bitset<std::to_underlying(SysFreq::MAX)>;
 

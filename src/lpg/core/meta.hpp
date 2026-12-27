@@ -20,6 +20,8 @@
 
 #include <string_view>
 #include <tuple>
+#include <stddef.h>
+#include <type_traits>
 
 /* Only the generator's parser, which is clang, has to see these. */
 #ifdef __clang__
@@ -66,6 +68,48 @@ namespace lpg {
     inline constexpr std::tuple<> noAttributes() {
         return {};
     }
+
+    namespace detail {
+        struct NameBuffer {
+            char data[128] {};
+            size_t size = 0;
+
+            constexpr void append(char c) {
+                data[size++] = c; // too long a name is a compile error
+            }
+        };
+
+        /* The name of a specialization, which has to tell it apart in the registries: eg. "Name<2,0>". */
+        template<typename... TArgs>
+            requires ((std::is_integral_v<TArgs> || std::is_enum_v<TArgs>) && ...)
+        consteval NameBuffer templateName(std::string_view base, TArgs... args) {
+            NameBuffer result;
+            for (char c: base) {
+                result.append(c);
+            }
+            char separator = '<';
+            auto appendNumber = [&](long long value) {
+                result.append(separator);
+                separator = ',';
+                if (value < 0) {
+                    result.append('-');
+                }
+                char digits[20] {};
+                int count = 0;
+                do {
+                    const int digit = static_cast<int>(value % 10);
+                    digits[count++] = static_cast<char>('0' + (digit < 0 ? -digit : digit));
+                    value /= 10;
+                } while (value != 0);
+                while (count > 0) {
+                    result.append(digits[--count]);
+                }
+            };
+            (appendNumber(static_cast<long long>(args)), ...);
+            result.append('>');
+            return result;
+        }
+    } // namespace detail
 
     /* Specialized by generated code. */
     template<typename T>

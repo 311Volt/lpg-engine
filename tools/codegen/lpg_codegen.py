@@ -67,6 +67,7 @@ class Record:
     fields: list[tuple[str, list[tuple[str, bool]]]] = field(default_factory=list)
     handles: list[str] = field(default_factory=list)             # qualified message type names
     deps: dict[str, str] = field(default_factory=dict)           # annotated type -> header declaring it
+    params: list[str] = field(default_factory=list)              # types of the template parameters
 
 
 def normalize(path: str | os.PathLike) -> str:
@@ -115,7 +116,9 @@ class Extractor:
             if file is None or normalize(file.name) not in self.headers:
                 continue
             if child.kind in TEMPLATES and any(a in KINDS for a in annotations(child)):
-                fail(child, f"class templates cannot be annotated: '{child.spelling}'")
+                if child.kind != CursorKind.CLASS_TEMPLATE or [KINDS.get(a) for a in annotations(child)] != ["message"]:
+                    fail(child, f"the only templates which can be annotated are messages: '{child.spelling}'")
+                self.add(child, "message", normalize(file.name))
             if child.kind in RECORDS and child.is_definition():
                 kinds = [KINDS[a] for a in annotations(child) if a in KINDS]
                 if len(kinds) > 1:
@@ -132,7 +135,7 @@ class Extractor:
                 if not part.spelling:
                     fail(cursor, f"'{cursor.spelling}' is in an anonymous namespace, so generated code cannot name it")
                 namespaces.append(part.spelling)
-            elif part.kind not in RECORDS:
+            elif part.kind not in RECORDS and part != cursor:
                 fail(cursor, f"'{cursor.spelling}' is local to a function or template")
             elif part.access_specifier in (AccessSpecifier.PRIVATE, AccessSpecifier.PROTECTED):
                 fail(cursor, f"'{cursor.spelling}' is not public")
@@ -142,8 +145,17 @@ class Extractor:
         record = Record(kind, cursor.spelling, qualified_name(cursor), "::".join(namespaces), header)
         attributes = []  # waiting for the data member they belong to
         for child in cursor.get_children():
+            if child.kind in (CursorKind.TEMPLATE_TYPE_PARAMETER, CursorKind.TEMPLATE_TEMPLATE_PARAMETER):
+                fail(child, f"'{record.name}': only integral and enum template parameters are supported")
+            if child.kind == CursorKind.TEMPLATE_NON_TYPE_PARAMETER:
+                kind_of_param = child.type.get_canonical()
+                spelling = kind_of_param.spelling
+                record.params.append(f"::{spelling}" if kind_of_param.kind == TypeKind.ENUM else spelling)
+                continue
             attribute = next((ATTRIBUTES[a] for a in annotations(child) if a in ATTRIBUTES), None)
             if child.kind == CursorKind.VAR_DECL and attribute is not None:
+                if record.params:
+                    fail(child, f"'{record.name}': attributes are not supported in templates")
                 attributes.append(self.attribute(record, child, single=attribute))
                 continue
             # the type of the member may be declared along with it
@@ -211,10 +223,14 @@ class Extractor:
         message = params[-1].type
         if message.kind in REFERENCES:
             message = message.get_pointee()
-        definition = message.get_canonical().get_declaration().get_definition()
+        declaration = message.get_canonical().get_declaration()
+        # not null for a specialization of a class template, which may not have been instantiated
+        template = cindex.conf.lib.clang_getSpecializedCursorTemplate(declaration)
+        definition = template.get_definition() if template is not None else declaration.get_definition()
         if definition is None or "lpg.message" not in annotations(definition):
             fail(cursor, f"'{record.name}::msg' takes '{message.spelling}', which is not an LPG_MESSAGE")
-        name = qualified_name(definition)
+        # the type of the declaration, unlike that of the parameter, is never const
+        name = declaration.type.get_canonical().spelling if template is not None else qualified_name(definition)
         if name in record.handles:
             fail(cursor, f"'{record.name}' has two handlers for '{name}'")
         record.handles.append(name)
@@ -365,8 +381,16 @@ class Generator:
                 lines += ["}"]
 
             type_name = f"::{record.qualified}"
-            lines += ["", "template<>", f"struct lpg::TypeMeta<{type_name}> {{",
-                      f'    static constexpr std::string_view name = "{record.name}";',
+            parameters = ", ".join(f"{t} P{i}" for i, t in enumerate(record.params))
+            if record.params:
+                arguments = ", ".join(f"P{i}" for i in range(len(record.params)))
+                type_name += f"<{arguments}>"
+                names = [f'    static constexpr auto nameBuffer = ::lpg::detail::templateName("{record.name}", {arguments});',
+                         "    static constexpr std::string_view name {nameBuffer.data, nameBuffer.size};"]
+            else:
+                names = [f'    static constexpr std::string_view name = "{record.name}";']
+            lines += ["", f"template<{parameters}>", f"struct lpg::TypeMeta<{type_name}> {{",
+                      *names,
                       "    static constexpr auto fields = std::tuple{"]
             for name, attributes in record.fields:
                 function = f"::{attribute_namespace}::{prefix}_{name}" if attributes else "::lpg::noAttributes"
@@ -405,7 +429,9 @@ class Generator:
         for record in records.values():
             visit(record)
 
-        calls = [f"        types.registerMessage<::{r.qualified}>();" for r in ordered if r.kind == "message"]
+        # which specializations of a template there are is not known here
+        calls = [f"        types.registerMessage<::{r.qualified}>();"
+                 for r in ordered if r.kind == "message" and not r.params]
         calls += [f"        types.registerEntity<::{r.qualified}>();" for r in ordered if r.kind == "entity"]
 
         return "\n".join([
