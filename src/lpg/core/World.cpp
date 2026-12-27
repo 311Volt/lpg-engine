@@ -7,6 +7,7 @@
 #include "entity.hpp"
 #include <lpg/core/message.gen.hpp>
 #include "../util/ArrayMap.hpp"
+#include "../util/SmallVector.hpp"
 #include "../util/SpatialGrid.hpp"
 
 #include <algorithm>
@@ -167,10 +168,8 @@ namespace lpg {
                 return occupancy[offset / 64] & bitOf(offset);
             }
 
-            //TODO [optimization] return a custom-made range instead of std::vector
-            [[nodiscard]] std::vector<std::pair<int, int>> getActiveRanges() const {
-                std::vector<std::pair<int, int>> result;
-                result.reserve(8);
+            [[nodiscard]] SmallVector<std::pair<int, int>, 8> getActiveRanges() const {
+                SmallVector<std::pair<int, int>, 8> result;
                 for (int i = 0; i < EntityPageSize; i++) {
                     if (not isEntityPresent(i)) {
                         continue;
@@ -1188,9 +1187,8 @@ namespace lpg {
             size_t count;
         };
 
-        //TODO optimization - avoid allocation here
         // Collected before any handler runs, so entities spawned by handlers are left out
-        std::vector<Batch> batches;
+        SmallVector<Batch, 8> batches;
 
         auto collect = [&](int32_t typeId) {
             const auto* interface = EntityRegistry::instance().findInterface(typeId);
@@ -1199,7 +1197,7 @@ namespace lpg {
             }
 
             struct Env {
-                std::vector<Batch>& batches;
+                SmallVectorImpl<Batch>& batches;
                 void (*sendMsgFn)(World&, const void*, void*, size_t);
                 int entSize;
             } env = {
